@@ -35,6 +35,13 @@ from apps.orchestration.artifacts import (
     ArtifactValidationError,
     is_sha256_digest,
 )
+from apps.orchestration.dispatch import (
+    DISPATCH_BATCH_SIZE,
+    claim_offload,
+    due_jobs,
+    is_r_operation,
+    publish_offload,
+)
 from apps.orchestration.runpod import (
     RunpodApiError,
     RunpodConfigurationError,
@@ -55,10 +62,6 @@ STUB_TASK_VERSION = "0.1.0-stub"
 RENV_LOCKFILE_STUB = "renv.lock:stub"
 
 
-def _is_r_operation(operation: str) -> bool:
-    return operation.startswith("data_science.r.")
-
-
 def renv_code_ref() -> str:
     """Provenance code_ref for R tasks: the active immutable renv lockfile."""
     env_hash = os.environ.get("RENV_LOCKFILE_HASH", "").strip()
@@ -71,9 +74,25 @@ def renv_code_ref() -> str:
     return hashlib.sha256(RENV_LOCKFILE_STUB.encode("utf-8")).hexdigest()
 
 
+@shared_task(name="apps.orchestration.tasks.dispatch_admitted_offload", bind=True)
+def dispatch_admitted_offload(self, job_id: str) -> dict:
+    """Use the durable claim at the worker that will run the admitted Job."""
+    from apps.orchestration.models import Job
+
+    job = Job.objects.filter(pk=job_id, dispatch_after__isnull=False).first()
+    if job is None:
+        return {"error": "missing"}
+    if not claim_offload(job, self.request.id):
+        job.refresh_from_db(fields=["status"])
+        return {"status": job.status}
+    if is_r_operation(job.operation):
+        return run_offload_r(job_id)
+    return run_offload_python(job_id)
+
+
 @shared_task(name="apps.orchestration.tasks.dispatch_offload", bind=True)
 def dispatch_offload(self, job_id: str) -> dict:
-    """Route by operation name to the matching stub executor."""
+    """Keep the existing message path for older and extraction Jobs."""
     from apps.orchestration.models import Job
 
     try:
@@ -81,6 +100,9 @@ def dispatch_offload(self, job_id: str) -> dict:
     except Job.DoesNotExist:
         logger.error("dispatch_offload: job %s missing", job_id)
         return {"error": "missing"}
+
+    if job.dispatch_after is not None:
+        return {"status": job.status}
 
     if job.status == Job.Status.CANCELED:
         return {"status": "canceled"}
@@ -117,7 +139,7 @@ def dispatch_offload(self, job_id: str) -> dict:
     job.celery_task_id = self.request.id or job.celery_task_id
     job.save(update_fields=["status", "started_at", "celery_task_id", "updated_at"])
 
-    if _is_r_operation(job.operation):
+    if is_r_operation(job.operation):
         # Calling the task directly here would execute it on the default worker
         # and silently bypass the dedicated R image. apply_async preserves the
         # queue boundary even when CELERY_TASK_ALWAYS_EAGER is used in tests.
@@ -126,6 +148,17 @@ def dispatch_offload(self, job_id: str) -> dict:
         job.save(update_fields=["celery_task_id", "updated_at"])
         return {"status": "queued", "celery_task_id": job.celery_task_id}
     return run_offload_python(str(job.id))
+
+
+@shared_task(name="apps.orchestration.tasks.sweep_offload_dispatch")
+def sweep_offload_dispatch() -> int:
+    """Recover accepted jobs that a worker has not claimed."""
+    pending = list(
+        due_jobs().order_by("dispatch_after", "id").values_list("id", "operation")[
+            :DISPATCH_BATCH_SIZE
+        ]
+    )
+    return sum(publish_offload(job_id, operation) for job_id, operation in pending)
 
 
 @shared_task(name="apps.orchestration.tasks.run_offload_python")
@@ -952,8 +985,15 @@ def cancel_job_task(job_id: str) -> dict:
 
 @shared_task(name="apps.orchestration.tasks.re_run_job")
 def re_run_job(job_id: str) -> dict:
-    """Re-enqueue with the same operation_id (idempotency key)."""
+    """Request dispatch again, leaving an owned durable execution alone."""
     from apps.orchestration.models import Job
+
+    job = Job.objects.get(id=job_id)
+    if job.dispatch_after is not None:
+        if job.status == Job.Status.QUEUED:
+            publish_offload(job.id, job.operation)
+            job.refresh_from_db(fields=["status", "celery_task_id"])
+        return {"job_id": job_id, "status": job.status, "celery_task_id": job.celery_task_id}
 
     with transaction.atomic():
         job = Job.objects.select_for_update().get(id=job_id)

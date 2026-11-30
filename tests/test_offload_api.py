@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier, Lock
+from types import SimpleNamespace
 
 import pytest
+from django.db import close_old_connections, connection, transaction
 from django.test import Client, override_settings
+from django.utils import timezone
+from kombu.exceptions import OperationalError
 
 from apps.billing.models import Plan, Subscription
 from apps.keys.mint import mint_api_key
@@ -25,7 +32,215 @@ def client(db):
     return client
 
 
-@pytest.mark.django_db
+def _post_gnn(client, *, dim=32):
+    return client.post(
+        "/internal/offload/invoke",
+        data=json.dumps({
+            "operation": "data_science.gnn.embed",
+            "operation_id": "gnn-fixture",
+            "input": {"schema_json": "{}", "rows": 0, "payload_digest": "fixture"},
+            "params": {"dim": dim},
+        }),
+        content_type="application/json",
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+def test_operation_key_refuses_a_changed_request(client):
+    accepted = _post_gnn(client)
+    assert accepted.status_code == 200
+
+    changed = _post_gnn(client, dim=64)
+
+    assert changed.status_code == 409
+    assert Job.objects.get(tenant=client.tenant).kwargs_json["params"] == {"dim": 32}
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(CELERY_TASK_ALWAYS_EAGER=False, OFFLOAD_EXECUTION_MODE="stub")
+def test_broker_ack_loss_leaves_accepted_job_and_sweep_recovers(client, monkeypatch):
+    from apps.orchestration.tasks import dispatch_admitted_offload
+
+    deliveries = []
+
+    def accept_message(args, *unused, **options):
+        deliveries.append(args)
+        if len(deliveries) == 1:
+            raise OperationalError("broker reply lost")
+        return SimpleNamespace(id=options["task_id"])
+
+    monkeypatch.setattr(dispatch_admitted_offload, "apply_async", accept_message)
+    client.raise_request_exception = False
+    accepted = _post_gnn(client)
+
+    assert accepted.status_code == 200
+    job = Job.objects.get(id=accepted.json()["job_id"])
+    assert job.status == Job.Status.QUEUED
+    assert len(deliveries) == 1
+
+    from apps.orchestration.tasks import sweep_offload_dispatch
+
+    Job.objects.filter(id=job.id).update(dispatch_after=timezone.now() - timedelta(seconds=1))
+    sweep_offload_dispatch()
+    assert len(deliveries) == 2
+
+    observed = []
+    monkeypatch.setattr(
+        "bridges.rust_provenance.StubProvenanceClient.post_derivation",
+        lambda self, payload: observed.append(payload["activity"]["name"]),
+    )
+    for delivery in deliveries:
+        dispatch_admitted_offload.run(*delivery)
+
+    job.refresh_from_db()
+    assert job.status == Job.Status.SUCCEEDED
+    assert observed == ["data_science.gnn.embed"]
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+def test_sweep_finds_an_accepted_job_that_never_reached_the_broker(client, monkeypatch):
+    from apps.orchestration import api
+    from apps.orchestration.tasks import dispatch_admitted_offload, sweep_offload_dispatch
+
+    deliveries = []
+
+    def send(args, *unused, **options):
+        deliveries.append(args)
+        return SimpleNamespace(id=options["task_id"])
+
+    monkeypatch.setattr(api, "publish_offload", lambda *args: None)
+    monkeypatch.setattr(dispatch_admitted_offload, "apply_async", send)
+    response = _post_gnn(client)
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    assert deliveries == []
+
+    assert sweep_offload_dispatch() == 1
+    assert sweep_offload_dispatch() == 0
+    assert deliveries == [[job_id]]
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(CELERY_TASK_ALWAYS_EAGER=False)
+def test_dispatch_waits_for_commit_and_rollback_emits_no_message(client, monkeypatch):
+    from apps.orchestration.tasks import dispatch_admitted_offload
+
+    sent = []
+
+    def send(args, *unused, **options):
+        sent.append(args)
+        return SimpleNamespace(id="mock-broker-task")
+
+    monkeypatch.setattr(dispatch_admitted_offload, "apply_async", send)
+    with transaction.atomic():
+        response = _post_gnn(client)
+        assert response.status_code == 200
+        assert sent == []
+        transaction.set_rollback(True)
+    assert Job.objects.filter(tenant=client.tenant).count() == 0
+    assert sent == []
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(CELERY_TASK_ALWAYS_EAGER=False, OFFLOAD_EXECUTION_MODE="stub")
+def test_claimed_job_cannot_be_redispatched_after_worker_failure(client, monkeypatch):
+    from apps.orchestration.tasks import dispatch_admitted_offload, re_run_job
+
+    response = _post_gnn(client)
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    calls = []
+
+    def interrupted(*args, **kwargs):
+        calls.append("started")
+        raise RuntimeError("worker interrupted after claiming")
+
+    monkeypatch.setattr("apps.orchestration.tasks._complete_stub", interrupted)
+    with pytest.raises(RuntimeError, match="worker interrupted"):
+        dispatch_admitted_offload.run(job_id)
+
+    re_run_job.run(job_id)
+    dispatch_admitted_offload.run(job_id)
+
+    assert calls == ["started"]
+    assert Job.objects.get(id=job_id).status == Job.Status.RUNNING
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(CELERY_TASK_ALWAYS_EAGER=False, R_OFFLOAD_EXECUTION_MODE="stub")
+def test_r_job_reaches_dedicated_queue_without_another_broker_handoff(client, monkeypatch):
+    from apps.orchestration.tasks import dispatch_admitted_offload, run_offload_r
+
+    sent = []
+
+    def send(args, *unused, **options):
+        sent.append((args, options.get("queue")))
+        return SimpleNamespace(id="mock-broker-task")
+
+    monkeypatch.setattr(dispatch_admitted_offload, "apply_async", send)
+    response = client.post(
+        "/internal/offload/invoke",
+        data=json.dumps({
+            "operation": "data_science.r.survey_weight",
+            "operation_id": "r-worker-fixture",
+            "input": {"payload_digest": "fixture"},
+        }),
+        content_type="application/json",
+    )
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    assert sent == [([job_id], "offload.r")]
+    monkeypatch.setattr(run_offload_r, "apply_async", send)
+
+    dispatch_admitted_offload.run(*sent[0][0])
+
+    assert sent == [([job_id], "offload.r")]
+    assert Job.objects.get(id=job_id).status == Job.Status.SUCCEEDED
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(CELERY_TASK_ALWAYS_EAGER=False, OFFLOAD_EXECUTION_MODE="stub")
+def test_postgres_workers_claim_the_same_job_once(client, monkeypatch):
+    from apps.orchestration.tasks import dispatch_admitted_offload
+
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL is required for real concurrent worker claims")
+
+    response = _post_gnn(client)
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    ready = Barrier(2, timeout=5)
+    lock = Lock()
+    observations = []
+
+    def post_derivation(self, payload):
+        with lock:
+            observations.append(payload["activity"]["name"])
+
+    monkeypatch.setattr(
+        "bridges.rust_provenance.StubProvenanceClient.post_derivation", post_derivation
+    )
+
+    def deliver():
+        close_old_connections()
+        try:
+            ready.wait()
+            return dispatch_admitted_offload.run(job_id)
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        deliveries = [workers.submit(deliver) for _ in range(2)]
+        for delivery in deliveries:
+            delivery.result(timeout=10)
+
+    assert observations == ["data_science.gnn.embed"]
+    assert Job.objects.get(id=job_id).status == Job.Status.SUCCEEDED
+
+
+@pytest.mark.django_db(transaction=True)
 @override_settings(CELERY_TASK_ALWAYS_EAGER=True, CELERY_TASK_EAGER_PROPAGATES=True)
 def test_invoke_creates_job_and_completes(client):
     op_id = f"op-{uuid.uuid4()}"
@@ -59,7 +274,7 @@ def test_invoke_creates_job_and_completes(client):
     assert status.json()["output"]["payload_digest"] == job.output_payload_digest
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @override_settings(CELERY_TASK_ALWAYS_EAGER=True, CELERY_TASK_EAGER_PROPAGATES=True)
 def test_invoke_idempotent_on_operation_id(client):
     op_id = f"op-{uuid.uuid4()}"
@@ -116,14 +331,22 @@ def test_operation_id_is_idempotent_per_tenant(client):
 
 @pytest.mark.django_db
 @override_settings(CELERY_TASK_ALWAYS_EAGER=False)
-def test_invoke_concurrent_idempotency_while_queued(client):
-    """A8-DJ: same operation_id while first still queued returns same job_id (DB unique)."""
+def test_legacy_queued_job_reuses_a_verifiable_request(client):
+    """An original job's exact persisted inputs still bind its key."""
     op_id = f"op-queued-{uuid.uuid4()}"
     existing = Job.objects.create(
         tenant=client.tenant,
         operation="data_science.gnn.denoise",
         operation_id=op_id,
         status=Job.Status.QUEUED,
+        input_payload_digest="x",
+        kwargs_json={
+            "params": {},
+            "input_entity_ids": [],
+            "input_schema_json": "{}",
+            "input_rows": 0,
+            "input_artifact_key": "",
+        },
     )
     body = {
         "operation": "data_science.gnn.denoise",
@@ -175,7 +398,7 @@ def test_invoke_hard_quota_concurrent_jobs_429(client):
     assert resp.status_code == 429, resp.content
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @override_settings(CELERY_TASK_ALWAYS_EAGER=True, CELERY_TASK_EAGER_PROPAGATES=True)
 def test_r_offload_sets_renv_code_ref(client, monkeypatch):
     monkeypatch.setenv("RENV_LOCKFILE_HASH", "renv-hash-fixture")

@@ -119,11 +119,11 @@ def queued(monkeypatch):
     class Result:
         id = "celery-task-1"
 
-    def delay(job_id):
-        dispatched.append(job_id)
+    def publish(args, **kwargs):
+        dispatched.append(args[0])
         return Result()
 
-    monkeypatch.setattr("apps.orchestration.api.dispatch_offload.delay", delay)
+    monkeypatch.setattr("apps.orchestration.tasks.dispatch_admitted_offload.apply_async", publish)
     return dispatched
 
 
@@ -220,7 +220,7 @@ def test_content_upload_requires_the_invoke_scope(s3):
 # --- invoke -----------------------------------------------------------------
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @override_settings(**RUNPOD)
 def test_invoke_queues_an_uploaded_bundle_and_records_its_estimate(client, s3, queued):
     s3.objects[_content_key(client.tenant)] = BUNDLE
@@ -440,24 +440,28 @@ def test_invoke_refuses_paid_execution_without_a_price(client, s3, queued):
     assert "RUNPOD_SCIENTIFIC_PRICE_PER_SECOND_USD" in response.json()["detail"]
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @override_settings(**RUNPOD)
 def test_invoke_is_idempotent_on_the_theorem_job_id(client, s3, queued):
     s3.objects[_content_key(client.tenant)] = BUNDLE
     body = _invoke_body(client.tenant, operation_id="cj_0123456789abcdef")
 
     first = _post(client, "/internal/offload/invoke", body)
-    # The same job again is the same job, even with a budget it would now fail.
-    body["params"]["budget"] = {"max_usd": 0.0}
+    # Retrying an admitted command resolves its saved Job even if the bundle
+    # goes away. A modified budget changes the invocation.
+    del s3.objects[_content_key(client.tenant)]
     second = _post(client, "/internal/offload/invoke", body)
+    body["params"]["budget"] = {"max_usd": 0.0}
+    changed = _post(client, "/internal/offload/invoke", body)
 
     assert first.status_code == 200 and second.status_code == 200
     assert second.json() == {**first.json(), "reused": True}
+    assert changed.status_code == 409
     assert Job.objects.filter(operation_id="cj_0123456789abcdef").count() == 1
     assert len(queued) == 1
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @override_settings(CELERY_TASK_ALWAYS_EAGER=True, CELERY_TASK_EAGER_PROPAGATES=True)
 def test_stub_mode_completes_like_the_other_operations(client, provenance):
     """Locally, the job completes through the deterministic stub, with no storage."""
