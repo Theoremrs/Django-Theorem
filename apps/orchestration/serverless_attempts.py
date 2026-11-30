@@ -26,10 +26,13 @@ class ResolutionConflict(ValueError):
     """The resolution does not match the attempt's outstanding liability."""
 
 
-def claim_launch(job: Job, endpoint_id: str, rate: Decimal) -> ScientificAttempt | None:
+def claim_launch(
+    job: Job, endpoint_id: str, rate: Decimal, *, dispatch_task_id: str | None = None,
+) -> ScientificAttempt | None:
     now = timezone.now()
     return scientific_attempts.claim_launch(
         job,
+        dispatch_task_id=dispatch_task_id,
         placement=ScientificAttempt.Placement.SERVERLESS,
         endpoint_id=endpoint_id,
         quoted_hourly_usd=0,

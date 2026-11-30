@@ -85,6 +85,8 @@ def dispatch_admitted_offload(self, job_id: str) -> dict:
     job = Job.objects.filter(pk=job_id, dispatch_after__isnull=False).first()
     if job is None:
         return {"error": "missing"}
+    if settings.OFFLOAD_EXECUTION_MODE == "runpod" and scientific_attempts.uses_serverless_dispatch_claim(job):
+        return _run_runpod_offload(job_id, dispatch_task_id=self.request.id or job.celery_task_id)
     if not claim_offload(job, self.request.id):
         job.refresh_from_db(fields=["status"])
         return {"status": job.status}
@@ -330,21 +332,30 @@ def _append_log(job, line: str) -> None:
 
 
 def _fail_job(
-    job_id: str, error: str, *, log_prefix: str, error_code: str = "", remote_logs: str = ""
+    job_id: str, error: str, *, log_prefix: str, error_code: str = "", remote_logs: str = "",
+    unclaimed_serverless: bool = False,
 ) -> dict[str, str]:
     from apps.orchestration.models import Job
 
-    job = Job.objects.get(id=job_id)
-    if job.status == Job.Status.CANCELED:
-        return {"status": "canceled"}
-    job.status = Job.Status.FAILED
-    job.error = error
-    job.error_code = error_code
-    job.ended_at = dj_timezone.now()
-    if remote_logs:
-        _append_log(job, f"[{log_prefix} remote] {remote_logs[-2_000:]}")
-    _append_log(job, f"[{log_prefix}] failed: {error}")
-    job.save(update_fields=["status", "error", "error_code", "ended_at", "logs", "updated_at"])
+    with transaction.atomic():
+        job = Job.objects.select_for_update().get(id=job_id)
+        if unclaimed_serverless and (
+            job.status != Job.Status.QUEUED
+            or not scientific_attempts.uses_serverless_dispatch_claim(job)
+            or scientific_attempts.has_attempt(job.id)
+            or (job.kwargs_json.get("runpod") or {}).get("job_id")
+        ):
+            return {"status": job.status}
+        if job.status == Job.Status.CANCELED:
+            return {"status": "canceled"}
+        job.status = Job.Status.FAILED
+        job.error = error
+        job.error_code = error_code
+        job.ended_at = dj_timezone.now()
+        if remote_logs:
+            _append_log(job, f"[{log_prefix} remote] {remote_logs[-2_000:]}")
+        _append_log(job, f"[{log_prefix}] failed: {error}")
+        job.save(update_fields=["status", "error", "error_code", "ended_at", "logs", "updated_at"])
     return {"status": "failed", "error": error}
 
 
@@ -450,10 +461,12 @@ def _serverless_client(endpoint_id: str) -> RunpodServerlessClient:
     )
 
 
-def _run_runpod_offload(job_id: str) -> dict[str, str]:
+def _run_runpod_offload(job_id: str, *, dispatch_task_id: str | None = None) -> dict[str, str]:
     from apps.orchestration.models import Job
 
     job = Job.objects.get(id=job_id)
+    if dispatch_task_id is not None and job.status != Job.Status.QUEUED:
+        return {"status": job.status}
     if job.output_publication_after or job.output_artifact_version_id:
         return {"status": job.status}
     if job.status == Job.Status.CANCELED:
@@ -495,7 +508,9 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
                 job, store=store, output_artifact_key=output_artifact_key, price=rate,
             )
             policy = scientific.runpod_policy(job)
-            attempt = serverless_attempts.claim_launch(job, endpoint_id, rate)
+            attempt = serverless_attempts.claim_launch(
+                job, endpoint_id, rate, dispatch_task_id=dispatch_task_id,
+            )
             if attempt is None:
                 job.refresh_from_db(fields=["status"])
                 return {"status": job.status}
@@ -573,6 +588,7 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
     except scientific.TransferLifetimeError as exc:
         return _fail_job(
             job_id, str(exc), log_prefix="RunPod", error_code="transfer_lifetime_exceeded",
+            unclaimed_serverless=dispatch_task_id is not None,
         )
     except (
         ArtifactConfigurationError,
@@ -600,7 +616,10 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
                 return {"status": "canceled"}
         if attempt is not None and remote_job_id is not None:
             _record_serverless_status(attempt, client)
-        return _fail_job(job_id, error_msg, log_prefix="RunPod")
+        return _fail_job(
+            job_id, error_msg, log_prefix="RunPod",
+            unclaimed_serverless=dispatch_task_id is not None and attempt is None,
+        )
 
     complete = partial(
         _complete_runpod, job, store, output_artifact_key, result,

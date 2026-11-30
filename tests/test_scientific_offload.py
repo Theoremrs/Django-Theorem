@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from threading import Event, Lock
+from threading import Barrier, Event, Lock
 from urllib.parse import urlencode
 
 import pytest
@@ -29,9 +29,9 @@ from apps.billing.models import Plan, Subscription, Usage
 from apps.billing.usage import accumulate
 from apps.keys.mint import mint_api_key
 from apps.orchestration import scientific
-from apps.orchestration.artifacts import ArtifactStore
-from apps.orchestration.models import Job
-from apps.orchestration.tasks import run_offload_python
+from apps.orchestration.artifacts import ArtifactConfigurationError, ArtifactStore
+from apps.orchestration.models import Job, ScientificAttempt
+from apps.orchestration.tasks import dispatch_admitted_offload, run_offload_python, sweep_offload_dispatch
 from apps.tenancy.models import Tenant
 from theorem_control.rl.runpod import RunpodPodApiError
 
@@ -591,6 +591,206 @@ def runpod(monkeypatch):
     FakeRunpod.instances = []
     monkeypatch.setattr("apps.orchestration.tasks.RunpodServerlessClient", FakeRunpod)
     return FakeRunpod
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+@pytest.mark.parametrize("interrupt_at", ["preparation", "attempt_transaction"])
+def test_admitted_serverless_recovers_interruption_before_durable_attempt(
+    client, s3, queued, runpod, monkeypatch, interrupt_at,
+):
+    from apps.orchestration import scientific_attempts
+
+    class WorkerStopped(Exception):
+        pass
+
+    s3.objects[_content_key(client.tenant)] = BUNDLE
+    body = _invoke_body(client.tenant)
+    admitted = _post(client, "/internal/offload/invoke", body)
+    assert admitted.status_code == 200, admitted.content
+    job_id = admitted.json()["job_id"]
+
+    def interrupt(*args, **kwargs):
+        raise WorkerStopped
+
+    with monkeypatch.context() as fail:
+        if interrupt_at == "preparation":
+            fail.setattr(scientific, "runpod_input", interrupt)
+        else:
+            def interrupt_claim(*args, **kwargs):
+                assert ScientificAttempt.objects.filter(job_id=job_id).exists()
+                raise WorkerStopped
+
+            fail.setattr(scientific_attempts, "claim_offload", interrupt_claim)
+        with pytest.raises(WorkerStopped):
+            dispatch_admitted_offload.run(job_id)
+
+    job = Job.objects.get(pk=job_id)
+    assert job.status == Job.Status.QUEUED
+    assert job.started_at is None
+    assert not ScientificAttempt.objects.filter(job=job).exists()
+    assert not Usage.objects.filter(tenant=client.tenant).exists()
+    assert scientific.reserved_usd(client.tenant.id) == job.estimated_cost_usd
+    replay = _post(client, "/internal/offload/invoke", body).json()
+    assert replay["job_id"] == job_id and replay["reused"]
+
+    Job.objects.filter(pk=job.pk).update(dispatch_after=timezone.now() - timedelta(seconds=1))
+    assert sweep_offload_dispatch() == 1
+    assert queued == [job_id, job_id]
+
+    original_submit = runpod.submit
+
+    def submit(self, payload, **kwargs):
+        attempt = ScientificAttempt.objects.get(job=job)
+        job.refresh_from_db()
+        assert job.status == Job.Status.RUNNING and job.started_at is not None
+        assert payload["attempt_id"] == str(attempt.id)
+        assert dispatch_admitted_offload.run(job_id) == {"status": "running"}
+        return original_submit(self, payload, **kwargs)
+
+    runpod.finish = lambda *_: {"status": "FAILED", "executionTime": 2500, "error": "fixture"}
+    monkeypatch.setattr(runpod, "submit", submit)
+    assert dispatch_admitted_offload.run(job_id)["status"] == "failed"
+    assert dispatch_admitted_offload.run(job_id)["status"] == "failed"
+    assert len([instance for instance in runpod.instances if instance.submitted]) == 1
+    assert ScientificAttempt.objects.filter(job=job).count() == 1
+    assert Usage.objects.get(tenant=client.tenant).counters["credit_usd_micros"] == 1000
+    assert scientific.reserved_usd(client.tenant.id) == 0
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_admitted_serverless_preparation_refusal_releases_unclaimed_reservation(
+    client, s3, queued, runpod, monkeypatch,
+):
+    s3.objects[_content_key(client.tenant)] = BUNDLE
+    admitted = _post(client, "/internal/offload/invoke", _invoke_body(client.tenant))
+    assert admitted.status_code == 200, admitted.content
+    job_id = admitted.json()["job_id"]
+
+    def refuse(*args, **kwargs):
+        raise ArtifactConfigurationError("fixture worker cannot prepare the request")
+
+    monkeypatch.setattr(scientific, "runpod_input", refuse)
+    result = dispatch_admitted_offload.run(job_id)
+    job = Job.objects.get(pk=job_id)
+    assert result == {"status": "failed", "error": "fixture worker cannot prepare the request"}
+    assert job.status == Job.Status.FAILED and job.started_at is None
+    assert not ScientificAttempt.objects.filter(job=job).exists()
+    assert not Usage.objects.filter(tenant=client.tenant).exists()
+    assert scientific.reserved_usd(client.tenant.id) == 0
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+@pytest.mark.parametrize("competing_outcome", ["launch", "cancel"])
+def test_admitted_serverless_losing_preparation_cannot_change_winning_state(
+    client, s3, queued, runpod, monkeypatch, competing_outcome,
+):
+    if connection.vendor != "postgresql":
+        pytest.skip("concurrent preflight qualification requires PostgreSQL")
+    s3.objects[_content_key(client.tenant)] = BUNDLE
+    admitted = _post(client, "/internal/offload/invoke", _invoke_body(client.tenant))
+    assert admitted.status_code == 200, admitted.content
+    job_id = admitted.json()["job_id"]
+    original_prepare = scientific.runpod_input
+    preparing, release = Event(), Event()
+
+    def prepare(*args, **kwargs):
+        if not preparing.is_set():
+            preparing.set()
+            assert release.wait(timeout=5)
+            raise ArtifactConfigurationError("fixture worker cannot prepare the request")
+        return original_prepare(*args, **kwargs)
+
+    def delivery():
+        close_old_connections()
+        try:
+            return dispatch_admitted_offload.run(job_id)
+        finally:
+            close_old_connections()
+
+    monkeypatch.setattr(scientific, "runpod_input", prepare)
+    runpod.finish = lambda *_: {"status": "FAILED", "executionTime": 2500, "error": "provider control"}
+    with ThreadPoolExecutor() as pool:
+        stale_worker = pool.submit(delivery)
+        try:
+            assert preparing.wait(timeout=5)
+            assert Job.objects.get(pk=job_id).status == Job.Status.QUEUED
+            if competing_outcome == "launch":
+                assert delivery()["status"] == "failed"
+            else:
+                monkeypatch.setattr("apps.orchestration.tasks.cancel_job_task.delay", lambda *_: None)
+                canceled = _post(client, f"/internal/offload/{job_id}/cancel")
+                assert canceled.status_code == 200 and canceled.json()["canceled"]
+        finally:
+            release.set()
+        expected = "failed" if competing_outcome == "launch" else "canceled"
+        assert stale_worker.result(timeout=5) == {"status": expected}
+    job = Job.objects.get(pk=job_id)
+    assert job.status == expected
+    assert job.error == ("provider control" if competing_outcome == "launch" else "")
+    assert ScientificAttempt.objects.filter(job=job).count() == (competing_outcome == "launch")
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_admitted_serverless_two_prepared_deliveries_create_one_attempt(client, s3, queued, runpod, monkeypatch):
+    from apps.orchestration import serverless_attempts
+
+    if connection.vendor != "postgresql":
+        pytest.skip("concurrent provider claim qualification requires PostgreSQL")
+    s3.objects[_content_key(client.tenant)] = BUNDLE
+    body = _invoke_body(client.tenant)
+    admitted = _post(client, "/internal/offload/invoke", body)
+    assert admitted.status_code == 200, admitted.content
+    job_id = admitted.json()["job_id"]
+    prepared = Barrier(2, timeout=5)
+    original_claim = serverless_attempts.claim_launch
+
+    def claim(*args, **kwargs):
+        prepared.wait()
+        return original_claim(*args, **kwargs)
+
+    def delivery():
+        close_old_connections()
+        try:
+            return dispatch_admitted_offload.run(job_id)["status"]
+        finally:
+            close_old_connections()
+
+    monkeypatch.setattr(serverless_attempts, "claim_launch", claim)
+    runpod.finish = lambda *_: {"status": "FAILED", "executionTime": 2500, "error": "provider control"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        deliveries = [pool.submit(delivery) for _ in range(2)]
+        statuses = {item.result(timeout=10) for item in deliveries}
+    assert "failed" in statuses and statuses <= {"running", "failed"}
+    attempt = ScientificAttempt.objects.get(job_id=job_id)
+    requests = [instance.submitted for instance in runpod.instances if instance.submitted]
+    assert len(requests) == 1 and requests[0]["attempt_id"] == str(attempt.id)
+    assert attempt.disposition == ScientificAttempt.Disposition.METERED
+    assert Usage.objects.get(tenant=client.tenant).counters["credit_usd_micros"] == 1000
+    replay = _post(client, "/internal/offload/invoke", body).json()
+    assert replay["job_id"] == job_id and replay["reused"]
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_existing_serverless_running_row_without_attempt_keeps_its_reservation(client, s3, queued, runpod):
+    s3.objects[_content_key(client.tenant)] = BUNDLE
+    admitted = _post(client, "/internal/offload/invoke", _invoke_body(client.tenant))
+    assert admitted.status_code == 200, admitted.content
+    job = Job.objects.get(pk=admitted.json()["job_id"])
+    Job.objects.filter(pk=job.pk).update(
+        status=Job.Status.RUNNING, started_at=timezone.now() - timedelta(hours=1),
+        dispatch_after=timezone.now() - timedelta(hours=1),
+    )
+    assert sweep_offload_dispatch() == 0
+    assert dispatch_admitted_offload.run(str(job.id)) == {"status": "running"}
+    assert runpod.instances == []
+    assert not ScientificAttempt.objects.filter(job=job).exists()
+    assert not Usage.objects.filter(tenant=client.tenant).exists()
+    assert scientific.reserved_usd(client.tenant.id) == job.estimated_cost_usd
 
 
 @pytest.mark.django_db
