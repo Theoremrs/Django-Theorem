@@ -160,7 +160,33 @@ def _verify_cut(catalog, scope, obj):
 
 
 
-def decide(registry, catalog, action, obj, authorize_placement):
+def _preserve_source_cut(registry, scope, obj, current, open_source):
+    if not current:
+        return
+    _, instance, _, active, revision, manifest = current
+    requested = bytes.fromhex(obj["cut_manifest"]) if obj["cut_manifest"] else None
+    if obj["cut_revision"] < revision or (obj["cut_revision"] == revision and requested != manifest):
+        raise EpochError("reservation would discard the protected recovery cut")
+    if not active:
+        if (obj["cut_revision"], requested) != (revision, manifest):
+            raise EpochError("an outstanding reservation must preserve its exact protected cut")
+        return
+
+    # A previous writer may have lost its COMMIT reply. Serialize with both
+    # its registry grant and its local publication barrier before sampling the head.
+    binding = registry.execute(
+        "SELECT catalog_binding FROM storage_epoch.destination WHERE instance_id=%s", (instance,)
+    ).fetchone()
+    with open_source() as source, source.transaction():
+        source.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        if binding != (independent_target(registry, source),):
+            raise EpochError("source probe does not identify the active catalog destination")
+        source.execute("SELECT storage_epoch_probe.lock_source_cut_v1(%s,%s,%s)",
+                       (str(scope.tenant_id), scope.database_id, str(scope.environment_id)))
+        _verify_cut(source, scope, obj)
+
+
+def decide(registry, catalog, action, obj, authorize_placement, open_source):
     """Call inside an operator transaction; publish one idempotent decision."""
     scope = validate_request(action, obj)
     with registry.transaction():
@@ -190,6 +216,8 @@ def decide(registry, catalog, action, obj, authorize_placement):
         expected = obj["expected_epoch"]
         if expected != (row[0] if row else 0):
             raise EpochError("storage epoch has changed")
+        if action == "reserve":
+            _preserve_source_cut(registry, scope, obj, row, open_source)
         _destination(registry, obj)
         instance = _uuid(obj["instance_id"])
         manifest = bytes.fromhex(obj["cut_manifest"]) if obj["cut_manifest"] else None
