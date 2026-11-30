@@ -21,10 +21,11 @@ from typing import Any
 
 from celery import shared_task
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone as dj_timezone
 import pyarrow as pa
 
-from apps.orchestration import scientific
+from apps.orchestration import pod_attempts, scientific
 from apps.orchestration.artifacts import (
     GZIP_CONTENT_TYPE,
     ArtifactConfigurationError,
@@ -83,6 +84,22 @@ def dispatch_offload(self, job_id: str) -> dict:
 
     if job.status == Job.Status.CANCELED:
         return {"status": "canceled"}
+
+    if job.operation == scientific.OPERATION:
+        if pod_attempts.has_attempt(job.id):
+            return {"status": job.status}
+        if scientific.job_placement(job) == "pod":
+            started = dj_timezone.now()
+            claimed = Job.objects.filter(pk=job.pk, status=Job.Status.QUEUED).update(
+                status=Job.Status.RUNNING,
+                started_at=started,
+                celery_task_id=self.request.id or job.celery_task_id,
+                updated_at=started,
+            )
+            if claimed:
+                return run_offload_python(job_id)
+            job.refresh_from_db(fields=["status"])
+            return {"status": job.status}
 
     # Idempotency: another worker may already own a finished/running twin.
     twin = (
@@ -400,6 +417,8 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
         return {"status": "canceled"}
     remote_job_id: str | None = None
     is_scientific = job.operation == scientific.OPERATION
+    if is_scientific and pod_attempts.has_attempt(job.id):
+        return {"status": job.status}
     if is_scientific and scientific.job_placement(job) == "pod":
         return _run_runpod_pod(job)
     try:
@@ -534,13 +553,13 @@ class _PodJobCanceled(Exception):
 
 
 def _await_pod_result(
-    job, client: RunpodPodClient, store: ArtifactStore, pod_id: str, result_key: str, seen: dict
+    job, client: RunpodPodClient, store: ArtifactStore, pod_id: str, result_key: str, seen: dict,
+    *, deadline: float,
 ) -> dict[str, Any]:
     """Poll for the worker's result until the Pod's deadline; ``seen`` keeps
     the Pod's last state, whose hourly rate prices the job."""
     from apps.orchestration.models import Job
 
-    deadline = monotonic() + scientific.pod_deadline_seconds(job)
     last_status = ""
     while True:
         job.refresh_from_db(fields=["status"])
@@ -571,16 +590,26 @@ def _await_pod_result(
         sleep(max(settings.RUNPOD_POLL_INTERVAL_SECONDS, 0.1))
 
 
-def _end_pod(job, client: RunpodPodClient, pod_id: str, seen: dict, began: float) -> None:
-    """Terminate the Pod, which stops its billing, and meter the time it lived."""
-    for attempt in range(3):
-        try:
-            client.terminate(pod_id)
-            break
-        except RunpodPodApiError as exc:
-            _append_log(job, f"[RunPod] terminating Pod {pod_id} failed (attempt {attempt + 1}): {exc}")
-            job.save(update_fields=["logs", "updated_at"])
-    scientific.charge(job, scientific.pod_cost(seen, monotonic() - began))
+def _pod_client() -> RunpodPodClient:
+    return RunpodPodClient(
+        api_key=settings.RUNPOD_API_KEY,
+        base_url=settings.RUNPOD_PODS_API_BASE,
+        timeout_seconds=settings.RUNPOD_REQUEST_TIMEOUT_SECONDS,
+    )
+
+
+@shared_task(name="apps.orchestration.tasks.sweep_scientific_pods")
+def sweep_scientific_pods() -> int:
+    """Reconcile abandoned or cleanup-pending attempts without launching work."""
+    pending = list(
+        pod_attempts.due_attempts().order_by("reconcile_after", "id")[
+            :pod_attempts.RECONCILE_BATCH_SIZE
+        ]
+    )
+    if not pending:
+        return 0
+    client = _pod_client()
+    return sum(pod_attempts.reconcile(attempt, client) for attempt in pending)
 
 
 def _run_runpod_pod(job) -> dict[str, str]:
@@ -589,8 +618,10 @@ def _run_runpod_pod(job) -> dict[str, str]:
     job_id = str(job.id)
     pod_id: str | None = None
     client: RunpodPodClient | None = None
+    attempt = None
+    issued = False
+    refused = False
     seen: dict[str, Any] = {}
-    began = monotonic()
     try:
         if job.tenant_id is None:
             raise ArtifactValidationError("RunPod jobs require an admitted tenant")
@@ -604,24 +635,43 @@ def _run_runpod_pod(job) -> dict[str, str]:
         result_key = store.output_key(
             job.tenant_id, job.operation_id, extension=scientific.POD_RESULT_EXTENSION
         )
-        client = RunpodPodClient(
-            api_key=settings.RUNPOD_API_KEY,
-            base_url=settings.RUNPOD_PODS_API_BASE,
-            timeout_seconds=settings.RUNPOD_REQUEST_TIMEOUT_SECONDS,
+        client = _pod_client()
+        hourly = scientific.pod_price_per_second() * 3600
+        attempt = pod_attempts.claim_launch(job, hourly)
+        if attempt is None:
+            job.refresh_from_db(fields=["status"])
+            return {"status": job.status}
+        deadline = monotonic() + max(
+            0, (attempt.reconcile_after - dj_timezone.now()).total_seconds(),
         )
         request = scientific.pod_request(
-            job, store=store, output_artifact_key=output_artifact_key, result_artifact_key=result_key
+            job, store=store, output_artifact_key=output_artifact_key,
+            result_artifact_key=result_key, name=attempt.provider_name,
         )
-        began = monotonic()
-        pod = client.create(request)
+        if monotonic() >= deadline:
+            raise RunpodPodTimeoutError("The Pod deadline elapsed before launch")
+        issued = True
+        try:
+            pod = client.create(request)
+        except RunpodPodApiError as exc:
+            # The documented authorization and validation refusals precede
+            # allocation. Transport errors and invalid replies stay unknown.
+            refused = exc.status_code in (401, 403, 422)
+            if refused:
+                raise
+            return _fail_job(
+                job_id, "The RunPod create outcome is unknown and will be observed",
+                log_prefix="RunPod", error_code="pod_create_outcome_unknown",
+            )
         pod_id = pod.pod_id
+        pod_attempts.record_provider_id(attempt, pod_id)
         metadata = dict(job.kwargs_json)
         metadata["output_artifact_key"] = output_artifact_key
         metadata["runpod"] = {"placement": "pod", "pod_id": pod_id}
         job.kwargs_json = metadata
         _append_log(job, f"[RunPod] created Pod {pod_id}: {pod.status}")
         job.save(update_fields=["kwargs_json", "logs", "updated_at"])
-        envelope = _await_pod_result(job, client, store, pod_id, result_key, seen)
+        envelope = _await_pod_result(job, client, store, pod_id, result_key, seen, deadline=deadline)
     except _PodJobCanceled:
         return {"status": "canceled"}
     except (
@@ -636,8 +686,13 @@ def _run_runpod_pod(job) -> dict[str, str]:
     ) as exc:
         return _fail_job(job_id, str(exc), log_prefix="RunPod")
     finally:
-        if client is not None and pod_id is not None:
-            _end_pod(job, client, pod_id, seen, began)
+        if attempt is not None:
+            if not issued or refused:
+                pod_attempts.close_without_resource(attempt)
+            else:
+                pod_attempts.mark_due(attempt)
+                if client is not None and attempt.provider_id:
+                    pod_attempts.reconcile(attempt, client, observed=seen)
     try:
         store.delete_artifact(job.tenant_id, result_key)
     except ArtifactStorageError as exc:
@@ -734,7 +789,10 @@ def _complete_runpod(
     job.status = Job.Status.SUCCEEDED
     job.ended_at = dj_timezone.now()
     _append_log(job, f"[RunPod] completed {remote_id}")
-    job.save()
+    job.save(update_fields=[
+        "output_artifact_key", "output_payload_digest", "output_schema_json", "output_rows",
+        "kwargs_json", "status", "ended_at", "logs", "updated_at",
+    ])
     _post_provenance(
         job,
         engine=engine,
@@ -897,11 +955,14 @@ def re_run_job(job_id: str) -> dict:
     """Re-enqueue with the same operation_id (idempotency key)."""
     from apps.orchestration.models import Job
 
-    job = Job.objects.get(id=job_id)
-    job.status = Job.Status.QUEUED
-    job.error = ""
-    job.ended_at = None
-    job.save(update_fields=["status", "error", "ended_at", "updated_at"])
+    with transaction.atomic():
+        job = Job.objects.select_for_update().get(id=job_id)
+        if job.operation == scientific.OPERATION and pod_attempts.has_attempt(job.id):
+            return {"job_id": str(job.id), "status": job.status, "celery_task_id": job.celery_task_id}
+        job.status = Job.Status.QUEUED
+        job.error = ""
+        job.ended_at = None
+        job.save(update_fields=["status", "error", "ended_at", "updated_at"])
     result = dispatch_offload.delay(str(job.id))
     job.celery_task_id = result.id or ""
     job.save(update_fields=["celery_task_id"])

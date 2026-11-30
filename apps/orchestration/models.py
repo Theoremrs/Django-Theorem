@@ -59,7 +59,7 @@ class Job(models.Model):
         decimal_places=6,
         null=True,
         blank=True,
-        help_text="Actual cost from the provider's reported execution time",
+        help_text="Settled charge from metered execution and the configured rate",
     )
     kwargs_json = models.JSONField(default=dict, blank=True)
     started_at = models.DateTimeField(null=True, blank=True)
@@ -79,3 +79,32 @@ class Job(models.Model):
 
     def __str__(self) -> str:
         return f"{self.operation} [{self.status}] {self.operation_id[:12]}"
+
+
+class ScientificBudgetGate(models.Model):
+    """Lock row for admission against the shared scientific budget."""
+
+    id = models.PositiveSmallIntegerField(primary_key=True)
+
+    class Meta:
+        db_table = "control_scientific_budget_gate"
+
+
+class ScientificPodAttempt(models.Model):
+    """One provider-create attempt and its cleanup obligation for a Job."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    job = models.OneToOneField(Job, related_name="pod_attempt", on_delete=models.CASCADE)
+    provider_id = models.CharField(max_length=128, blank=True, default="")
+    quoted_hourly_usd = models.DecimalField(max_digits=14, decimal_places=6)
+    started_at = models.DateTimeField()
+    reconcile_after = models.DateTimeField(db_index=True)
+    terminated_at = models.DateTimeField(null=True, blank=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "control_scientific_pod_attempt"
+
+    @property
+    def provider_name(self) -> str:
+        return f"theorem-scientific-{self.id.hex}"

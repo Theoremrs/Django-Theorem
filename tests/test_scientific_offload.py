@@ -11,12 +11,16 @@ import importlib.util
 import io
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from threading import Event, Lock
 from urllib.parse import urlencode
 
 import pytest
 from botocore.exceptions import ClientError
+from django.db import close_old_connections, connection
 from django.test import Client, override_settings
 from django.utils import timezone
 
@@ -29,6 +33,7 @@ from apps.orchestration.artifacts import ArtifactStore
 from apps.orchestration.models import Job
 from apps.orchestration.tasks import run_offload_python
 from apps.tenancy.models import Tenant
+from theorem_control.rl.runpod import RunpodPodApiError
 
 WORKER_PATH = (
     Path(__file__).resolve().parents[1] / "runpod" / "theorem_scientific_python_worker" / "worker.py"
@@ -368,6 +373,60 @@ def test_every_tenants_month_counts_against_the_runpod_monthly_limit(client, s3,
 
     assert response.status_code == 402
     assert "$0.200000 left of this month's $1.00 RunPod limit" in response.json()["detail"]
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**(RUNPOD | {"RUNPOD_SCIENTIFIC_MONTHLY_USD": "0.24"}))
+def test_two_postgres_tenants_cannot_both_reserve_the_last_gpu_allowance(
+    client, s3, queued, monkeypatch
+):
+    if connection.vendor != "postgresql":
+        pytest.skip("PostgreSQL is required for the platform-admission race")
+
+    other = Tenant.objects.create(slug=f"other-{uuid.uuid4().hex}")
+    other_key = mint_api_key(other, scopes=["offload:invoke"])
+    other_client = Client(HTTP_AUTHORIZATION=f"Bearer {other_key.plaintext}")
+    for tenant in (client.tenant, other):
+        s3.objects[_content_key(tenant)] = BUNDLE
+
+    first_read = Event()
+    second_read = Event()
+    release_first = Event()
+    gate = Lock()
+    original = scientific.month_spend_usd
+
+    def delayed_spend_read(*args, **kwargs):
+        amount = original(*args, **kwargs)
+        with gate:
+            is_first = not first_read.is_set()
+            if is_first:
+                first_read.set()
+            else:
+                second_read.set()
+        if is_first:
+            assert release_first.wait(timeout=8)
+        return amount
+
+    monkeypatch.setattr(scientific, "month_spend_usd", delayed_spend_read)
+
+    def invoke(http, tenant):
+        close_old_connections()
+        try:
+            return _post(http, "/internal/offload/invoke", _invoke_body(tenant)).status_code
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(invoke, client, client.tenant)
+        assert first_read.wait(timeout=5)
+        try:
+            second = workers.submit(invoke, other_client, other)
+            second_read.wait(timeout=1)
+        finally:
+            release_first.set()
+        assert sorted([first.result(timeout=10), second.result(timeout=10)]) == [200, 402]
+
+    assert Job.objects.filter(operation=scientific.OPERATION).count() == 1
 
 
 @pytest.mark.django_db
@@ -779,6 +838,137 @@ def test_a_pod_that_exits_without_reporting_fails_and_is_terminated(client, s3, 
     assert "ended as EXITED before its worker reported" in job.error
     assert pods.instances[0].terminated == ["pod-1"]
     assert job.cost_usd is not None
+
+
+@pytest.mark.django_db
+@override_settings(**POD)
+def test_lost_pod_create_is_observed_without_another_launch(client, s3, pods, monkeypatch):
+    s3.objects[_content_key(client.tenant)] = BUNDLE
+    creates = []
+    observed = False
+    terminations = []
+
+    def create(fake, payload):
+        creates.append(payload["name"])
+        raise RunpodPodApiError("create response lost")
+
+    def find(fake, name):
+        assert name == creates[0]
+        return {"id": "recovered-pod", "name": name, "cost": 0.69} if observed else None
+
+    monkeypatch.setattr(pods, "create", create)
+    monkeypatch.setattr(pods, "find_owned_pod", find, raising=False)
+    monkeypatch.setattr(pods, "terminate", lambda fake, pod_id: terminations.append(pod_id))
+    job = _running_job(client.tenant, resources=POD_RESOURCES)
+    Job.objects.filter(pk=job.pk).update(estimated_cost_usd=Decimal("0.264000"))
+
+    run_offload_python(str(job.id))
+    run_offload_python(str(job.id))
+
+    assert len(creates) == 1
+    from apps.orchestration.models import ScientificPodAttempt
+    from apps.orchestration.tasks import sweep_scientific_pods
+
+    attempt = ScientificPodAttempt.objects.get(job=job)
+    assert attempt.provider_name == creates[0]
+    assert scientific.reserved_usd(client.tenant.id) == Decimal("0.264000")
+    ScientificPodAttempt.objects.filter(job=job).update(reconcile_after=timezone.now() - timedelta(seconds=1))
+    sweep_scientific_pods()
+    assert terminations == []
+    assert scientific.reserved_usd(client.tenant.id) == Decimal("0.264000")
+
+    observed = True
+    ScientificPodAttempt.objects.filter(job=job).update(reconcile_after=timezone.now() - timedelta(seconds=1))
+    sweep_scientific_pods()
+
+    assert terminations == ["recovered-pod"]
+    assert len(creates) == 1
+    job.refresh_from_db()
+    assert job.cost_usd is None
+    assert scientific.reserved_usd(client.tenant.id) == Decimal("0.264000")
+    status = client.get(f"/internal/offload/{job.id}").json()
+    assert status["provider_cleanup_pending"] is False
+    assert status["provider_cost_pending"] is True
+
+
+@pytest.mark.django_db
+@override_settings(**POD)
+def test_termination_failures_hold_liability_until_cleanup_succeeds(client, s3, pods, monkeypatch):
+    s3.objects[_content_key(client.tenant)] = BUNDLE
+    pods.report = lambda fake, request: None
+    terminations = []
+    refuse = True
+
+    def terminate(fake, pod_id):
+        terminations.append(pod_id)
+        if refuse:
+            raise RunpodPodApiError("temporary provider failure")
+
+    monkeypatch.setattr(pods, "terminate", terminate)
+    job = _running_job(client.tenant, resources=POD_RESOURCES)
+    Job.objects.filter(pk=job.pk).update(estimated_cost_usd=Decimal("0.264000"))
+
+    assert run_offload_python(str(job.id))["status"] == "failed"
+    job.refresh_from_db()
+    assert job.cost_usd is None
+    assert scientific.reserved_usd(client.tenant.id) == Decimal("0.264000")
+    assert client.get(f"/internal/offload/{job.id}").json()["provider_cleanup_pending"] is True
+
+    from apps.orchestration.models import ScientificPodAttempt
+    from apps.orchestration.tasks import sweep_scientific_pods
+
+    refuse = False
+    ScientificPodAttempt.objects.filter(job=job).update(reconcile_after=timezone.now() - timedelta(seconds=1))
+    sweep_scientific_pods()
+    job.refresh_from_db()
+    assert job.cost_usd is None
+    assert not Usage.objects.filter(tenant=client.tenant).exists()
+    attempts = len(terminations)
+    sweep_scientific_pods()
+    job.refresh_from_db()
+    assert len(terminations) == attempts
+    assert not Usage.objects.filter(tenant=client.tenant).exists()
+    status = client.get(f"/internal/offload/{job.id}").json()
+    assert status["provider_cleanup_pending"] is False
+    assert status["provider_cost_pending"] is True
+
+
+@pytest.mark.django_db
+@override_settings(**POD)
+def test_sweep_retires_a_pod_from_a_crashed_worker(client, pods, monkeypatch):
+    from apps.orchestration.models import ScientificPodAttempt
+    from apps.orchestration.tasks import sweep_scientific_pods
+
+    job = _running_job(client.tenant, resources=POD_RESOURCES)
+    started = timezone.now() - timedelta(hours=1)
+    ScientificPodAttempt.objects.create(
+        job=job,
+        provider_id="abandoned-pod",
+        quoted_hourly_usd=Decimal("0.72"),
+        started_at=started,
+        reconcile_after=started,
+    )
+
+    assert sweep_scientific_pods() == 1
+
+    job.refresh_from_db()
+    assert pods.instances[0].created is None
+    assert pods.instances[0].terminated == ["abandoned-pod"]
+    assert job.status == Job.Status.FAILED
+    assert job.error_code == "worker_outcome_unknown"
+    assert job.cost_usd is None
+
+
+@pytest.mark.django_db
+def test_replayed_job_charge_keeps_one_usage_entry(client):
+    job = _running_job(client.tenant, resources=POD_RESOURCES)
+
+    scientific.charge(job, Decimal("0.012000"))
+    scientific.charge(Job.objects.get(pk=job.pk), Decimal("0.012000"))
+
+    job.refresh_from_db()
+    assert job.cost_usd == Decimal("0.012000")
+    assert Usage.objects.get(tenant=client.tenant).counters[scientific.CREDIT_METER] == 12_000
 
 
 @pytest.mark.django_db

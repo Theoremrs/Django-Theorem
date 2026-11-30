@@ -227,15 +227,28 @@ Python, the `uv.lock` digest, extras, extra requirements, resources and an
 optional `budget.max_usd`.
 
 Before queueing, the control plane checks the bundle is uploaded with that
-digest and prices the job at `resources.timeout_seconds` times
-`RUNPOD_SCIENTIFIC_PRICE_PER_SECOND_USD`. An estimate over `budget.max_usd`,
-or over the period credit left after metered spend and the estimates of the
-tenant's running jobs, is refused with 402. RunPod's execution timeout holds
-the job to that time plus a transfer grace. When the job ends, its RunPod
-`executionTime` times the price is the job's `cost_usd`, metered into
-`credit_usd_micros`. The result tarball's digest is checked on readback before
-the job succeeds; worker failures carry an `error_code` such as
-`environment_mismatch`.
+digest. Serverless admission prices execution time and Pod admission includes
+boot and transfer allowances. Django serializes the shared platform check in
+the same PostgreSQL transaction that creates the job, alongside the tenant
+credit and per-job limits. A refusal returns 402. Confirmed normal execution
+is metered into `credit_usd_micros` once. Normal Pod charges use a rate and
+worker-observed elapsed time. Provider invoices may report a different cost.
+The result tarball's digest is checked on readback before the job succeeds.
+Worker failures carry an `error_code` such as `environment_mismatch`.
+
+The scientific Pod worker records the launch attempt before calling RunPod.
+Replay keeps that attempt and never issues another create. Beat checks due
+attempts and can terminate a Pod by its recorded ID or a unique, exact match
+in the account's Pod listing. An empty, failed, or incomplete observation
+leaves the obligation open. Keep the configured account available for recovery
+until its attempts are reconciled. [Pod listing](https://docs.runpod.io/api-reference-v2/pods/list-pods) · [Pod termination](https://docs.runpod.io/api-reference-v2/pods/terminate-a-pod)
+
+A finished job can still report `provider_cleanup_pending` or
+`provider_cost_pending`. When recovery confirms cleanup without the original
+billable lifetime, Django holds the existing estimate until provider billing
+can settle it. The automatic recovery in this version covers Pod cleanup.
+Provider billing imports, recovery of a result lost with its worker,
+transfer URL renewal, and Serverless create recovery have separate gates.
 
 ### Reinforcement-learning machine-key admission
 
