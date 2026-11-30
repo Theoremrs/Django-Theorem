@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from functools import partial
 from typing import Any
 from uuid import UUID
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models.functions import Now
 from django.shortcuts import get_object_or_404
 from ninja import Field, Router, Schema
 from ninja.errors import HttpError
@@ -26,8 +30,9 @@ from apps.orchestration.artifacts import (
     ArtifactValidationError,
     is_sha256_digest,
 )
+from apps.orchestration.dispatch import is_r_operation, publish_offload
 from apps.orchestration.models import Job
-from apps.orchestration.tasks import dispatch_offload, cancel_job_task
+from apps.orchestration.tasks import cancel_job_task
 from apps.tenancy.models import Tenant
 
 router = Router(tags=["offload"])
@@ -46,6 +51,13 @@ REGISTERED_OPERATIONS = frozenset(
 )
 
 ACTIVE_JOB_STATUSES = (Job.Status.QUEUED, Job.Status.RUNNING)
+REQUEST_FIELDS = (
+    "params",
+    "input_entity_ids",
+    "input_schema_json",
+    "input_rows",
+    "input_artifact_key",
+)
 
 
 class ArrowBatchDescriptor(Schema):
@@ -144,18 +156,43 @@ def begin_artifact_upload(request):
         raise HttpError(503, "artifact storage unavailable") from exc
 
 
-@router.post("/invoke", response=InvokeResponse)
-def invoke_offload(request, body: InvokeRequest):
-    principal = require_machine_key(request, scope=OFFLOAD_INVOKE_SCOPE)
+def _request_digest(operation: str, input_digest: str, values: dict) -> str:
+    # Order of JSON object members does not change the request. Input lists
+    # and the submitted schema string remain significant.
+    payload = json.dumps(
+        [operation, input_digest, {key: values[key] for key in REQUEST_FIELDS}],
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return "v1:sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _stored_request_digest(job: Job) -> str | None:
+    if job.request_digest:
+        return job.request_digest
+    # Historical API jobs retain every invocation field alongside worker
+    # metadata. An incomplete row cannot establish equivalent work.
+    if not isinstance(job.kwargs_json, dict) or not all(
+        field in job.kwargs_json for field in REQUEST_FIELDS
+    ):
+        return None
+    try:
+        return _request_digest(job.operation, job.input_payload_digest, job.kwargs_json)
+    except ValueError:
+        return None
+
+
+def _validate_new_request(tenant_id: UUID, body: InvokeRequest) -> None:
     if body.operation not in REGISTERED_OPERATIONS:
         raise HttpError(400, f"unknown operation: {body.operation}")
     requires_artifact = settings.OFFLOAD_EXECUTION_MODE == "runpod" or (
-        body.operation.startswith("data_science.r.") and settings.R_OFFLOAD_EXECUTION_MODE == "rpy2"
+        is_r_operation(body.operation) and settings.R_OFFLOAD_EXECUTION_MODE == "rpy2"
     )
     if requires_artifact:
         store = _artifact_store_or_503()
         try:
-            store.validate_key(principal.tenant.id, body.input.artifact_key)
+            store.validate_key(tenant_id, body.input.artifact_key)
             if not is_sha256_digest(body.input.payload_digest):
                 raise ArtifactValidationError("input.payload_digest must be a sha256 digest")
             if not body.input.arrow_schema_json:
@@ -165,46 +202,58 @@ def invoke_offload(request, body: InvokeRequest):
         except ArtifactValidationError as exc:
             raise HttpError(400, str(exc)) from exc
 
+
+@router.post("/invoke", response=InvokeResponse)
+def invoke_offload(request, body: InvokeRequest):
+    principal = require_machine_key(request, scope=OFFLOAD_INVOKE_SCOPE)
+    tenant_id = principal.tenant.id
+    values = {
+        "params": body.params,
+        "input_entity_ids": body.input_entity_ids,
+        "input_schema_json": body.input.arrow_schema_json,
+        "input_rows": body.input.rows,
+        "input_artifact_key": body.input.artifact_key,
+    }
+    try:
+        digest = _request_digest(body.operation, body.input.payload_digest, values)
+    except ValueError as exc:
+        raise HttpError(400, "offload request contains a non-finite number") from exc
+
     with transaction.atomic():
         # Serialize quota and idempotency decisions within one tenant. The
         # matching database constraint protects the same invariant across
         # workers and process boundaries.
-        Tenant.objects.select_for_update().get(id=principal.tenant.id)
-        existing = Job.objects.filter(
-            tenant_id=principal.tenant.id,
+        Tenant.objects.select_for_update().get(id=tenant_id)
+        job = Job.objects.filter(
+            tenant_id=tenant_id,
             operation_id=body.operation_id,
         ).first()
-        if existing is not None:
-            return InvokeResponse(
-                job_id=existing.id,
-                operation_id=existing.operation_id,
-                status=existing.status,
-                reused=True,
+        reused = job is not None
+        if job is not None:
+            if _stored_request_digest(job) != digest:
+                raise HttpError(
+                    409, "operation_id is already bound to a different or unverifiable request"
+                )
+        else:
+            _validate_new_request(tenant_id, body)
+            _enforce_concurrent_job_quota(tenant_id)
+            job = Job.objects.create(
+                operation=body.operation,
+                operation_id=body.operation_id,
+                tenant_id=tenant_id,
+                request_digest=digest,
+                dispatch_after=Now(),
+                input_payload_digest=body.input.payload_digest,
+                kwargs_json=values,
             )
+        if job.status == Job.Status.QUEUED and job.dispatch_after is not None:
+            transaction.on_commit(partial(publish_offload, job.id, job.operation), robust=True)
 
-        _enforce_concurrent_job_quota(principal.tenant.id)
-        job = Job.objects.create(
-            operation=body.operation,
-            operation_id=body.operation_id,
-            tenant_id=principal.tenant.id,
-            input_payload_digest=body.input.payload_digest,
-            kwargs_json={
-                "params": body.params,
-                "input_entity_ids": body.input_entity_ids,
-                "input_schema_json": body.input.arrow_schema_json,
-                "input_rows": body.input.rows,
-                "input_artifact_key": body.input.artifact_key,
-            },
-            status=Job.Status.QUEUED,
-        )
-    async_result = dispatch_offload.delay(str(job.id))
-    job.celery_task_id = async_result.id or ""
-    job.save(update_fields=["celery_task_id"])
     return InvokeResponse(
         job_id=job.id,
         operation_id=job.operation_id,
         status=job.status,
-        reused=False,
+        reused=reused,
     )
 
 
