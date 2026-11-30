@@ -292,3 +292,22 @@ def test_r_task_runs_real_weighted_mean_from_arrow_artifact(monkeypatch):
     assert job.status == Job.Status.SUCCEEDED
     assert job.output_rows == 1
     assert "weighted_mean" in job.output_schema_json
+
+
+def test_serverless_client_distinguishes_auth_refusal_and_conflicting_status_id():
+    from apps.orchestration.runpod import RunpodApiError
+
+    responses = iter([
+        httpx.Response(401, json={"error": "unauthorized"}),
+        httpx.Response(200, json={"id": "remote-1"}),
+        httpx.Response(200, json={"id": "remote-other", "status": "COMPLETED", "executionTime": 42}),
+    ])
+    transport = httpx.MockTransport(lambda _request: next(responses))
+    client = RunpodServerlessClient(api_key="test-key", endpoint_id="endpoint-1", client=httpx.Client(transport=transport))
+
+    with pytest.raises(RunpodApiError) as failure:
+        client.submit({})
+    assert failure.value.status_code == 401
+    assert client.submit({}).job_id == "remote-1"
+    with pytest.raises(RunpodApiError, match="conflicting job id"):
+        client.status("remote-1")

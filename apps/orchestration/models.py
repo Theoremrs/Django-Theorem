@@ -100,17 +100,33 @@ class ScientificBudgetGate(models.Model):
         db_table = "control_scientific_budget_gate"
 
 
-class ScientificPodAttempt(models.Model):
-    """One provider-create attempt and its cleanup obligation for a Job."""
+class ScientificAttempt(models.Model):
+    """One provider-create attempt and its financial disposition for a Job."""
+
+    class Placement(models.TextChoices):
+        POD = "pod", "Pod"
+        SERVERLESS = "serverless", "Serverless"
+
+    class Disposition(models.TextChoices):
+        DECLINED = "provider_declined", "Declined before allocation"
+        METERED = "metered", "Settled from provider meter"
+        NO_ALLOCATION = "operator_no_allocation", "No allocation confirmed by operator"
+        OPERATOR_METERED = "operator_metered", "Meter confirmed by operator"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    job = models.OneToOneField(Job, related_name="pod_attempt", on_delete=models.CASCADE)
+    job = models.OneToOneField(Job, related_name="scientific_attempt", on_delete=models.CASCADE)
+    placement = models.CharField(max_length=10, choices=Placement.choices, default=Placement.POD)
+    endpoint_id = models.CharField(max_length=128, blank=True, default="")
     provider_id = models.CharField(max_length=128, blank=True, default="")
     quoted_hourly_usd = models.DecimalField(max_digits=14, decimal_places=6)
+    quoted_per_second_usd = models.CharField(max_length=128, blank=True, default="")
     started_at = models.DateTimeField()
     reconcile_after = models.DateTimeField(db_index=True)
+    provider_deadline = models.DateTimeField(null=True, blank=True)
     terminated_at = models.DateTimeField(null=True, blank=True)
     closed_at = models.DateTimeField(null=True, blank=True)
+    disposition = models.CharField(max_length=24, choices=Disposition.choices, blank=True, default="")
+    evidence_sha256 = models.CharField(max_length=64, blank=True, default="")
 
     class Meta:
         db_table = "control_scientific_pod_attempt"

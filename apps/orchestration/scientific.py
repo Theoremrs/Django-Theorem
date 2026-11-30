@@ -130,6 +130,13 @@ def price_per_second() -> Decimal:
     return price
 
 
+def serverless_rate(job) -> Decimal:
+    saved = job.kwargs_json.get("scientific_serverless_rate")
+    if saved is None:
+        return price_per_second()
+    return Decimal(saved)
+
+
 def placement(resources: dict[str, Any] | Resources) -> str:
     """The job's own choice, else the Serverless endpoint when one is configured."""
     chosen = resources.get("placement") if isinstance(resources, dict) else resources.placement
@@ -154,15 +161,16 @@ def pod_price_per_second() -> Decimal:
     return hourly / 3600
 
 
-def estimate_usd(params: ScientificParams) -> Decimal:
+def estimate_usd(params: ScientificParams, *, serverless_price: Decimal | None = None) -> Decimal:
     if placement(params.resources) == "pod":
         seconds = _provider_window_seconds(params.resources.timeout_seconds, "pod")
         return (pod_price_per_second() * seconds).quantize(Decimal("0.000001"))
-    return price_per_second() * params.resources.timeout_seconds
+    price = price_per_second() if serverless_price is None else serverless_price
+    return price * params.resources.timeout_seconds
 
 
 def reserved_usd(tenant_id: UUID) -> Decimal:
-    """Unsettled estimates, including Pods with pending cleanup."""
+    """Unsettled estimates, including ambiguous provider effects."""
     from apps.orchestration.models import Job
 
     total = Job.objects.filter(
@@ -189,8 +197,9 @@ def _outstanding_reservation(month_start=None) -> Q:
     active = Q(status__in=(Job.Status.QUEUED, Job.Status.RUNNING))
     if month_start is not None:
         active &= Q(created_at__gte=month_start)
-    pending_pod = Q(pod_attempt__isnull=False, pod_attempt__closed_at__isnull=True)
-    return Q(cost_usd__isnull=True) & (active | pending_pod)
+    return Q(cost_usd__isnull=True, scientific_attempt__closed_at__isnull=True) & (
+        active | Q(scientific_attempt__isnull=False)
+    )
 
 
 def month_spend_usd() -> Decimal:
@@ -199,8 +208,8 @@ def month_spend_usd() -> Decimal:
 
     now = timezone.now()
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    recorded_this_month = Q(pod_attempt__closed_at__gte=month_start) | Q(
-        pod_attempt__isnull=True, created_at__gte=month_start,
+    recorded_this_month = Q(scientific_attempt__closed_at__gte=month_start) | Q(
+        scientific_attempt__isnull=True, created_at__gte=month_start,
     )
     totals = Job.objects.filter(operation=OPERATION).aggregate(
         spent=Sum("cost_usd", filter=recorded_this_month),
@@ -372,16 +381,19 @@ def control_deadline_seconds(job) -> int:
     return _provider_window_seconds(timeout_seconds(job), "serverless")
 
 
-def cost_from_status(state: dict[str, Any]) -> Decimal | None:
+def cost_from_status(state: dict[str, Any], *, price: Decimal) -> Decimal | None:
     """RunPod's billed ``executionTime`` (milliseconds) times the endpoint's price."""
     raw = state.get("executionTime")
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    elapsed = Decimal(str(raw))
+    if not elapsed.is_finite() or elapsed < 0:
         return None
     try:
-        price = price_per_second()
-    except PricingUnavailable:
+        cost = (elapsed / 1000 * price).quantize(Decimal("0.000001"))
+    except InvalidOperation:
         return None
-    return (Decimal(str(raw)) / 1000 * price).quantize(Decimal("0.000001"))
+    return cost if 0 <= cost < Decimal("100000000") else None
 
 
 def charge(job, cost: Decimal) -> None:

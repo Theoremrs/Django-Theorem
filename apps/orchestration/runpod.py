@@ -25,6 +25,10 @@ class RunpodConfigurationError(RuntimeError):
 class RunpodApiError(RuntimeError):
     """RunPod rejected a request or returned an invalid response."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class RunpodTimeoutError(RuntimeError):
     """The control-plane deadline elapsed before the job reached a terminal state."""
@@ -80,6 +84,11 @@ class RunpodServerlessClient:
             try:
                 response = client.request(method, url, headers=self._headers, **kwargs)
                 response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise RunpodApiError(
+                    f"RunPod {method} {url} returned HTTP {exc.response.status_code}",
+                    status_code=exc.response.status_code,
+                ) from exc
             except httpx.HTTPError as exc:
                 raise RunpodApiError(f"RunPod {method} {url} failed: {exc}") from exc
             try:
@@ -106,14 +115,16 @@ class RunpodServerlessClient:
         if policy:
             body["policy"] = dict(policy)
         response = self._request("POST", self._url("run"), json=body)
-        job_id = str(response.get("id") or "").strip()
+        job_id = response.get("id")
+        if not isinstance(job_id, str) or not job_id or job_id != job_id.strip() or len(job_id) > 128:
+            raise RunpodApiError("RunPod /run response did not include a valid job id")
         status = str(response.get("status") or "").strip().upper()
-        if not job_id or not status:
-            raise RunpodApiError("RunPod /run response did not include id and status")
-        return SubmittedRunpodJob(job_id=job_id, status=status)
+        return SubmittedRunpodJob(job_id=job_id, status=status or "UNKNOWN")
 
     def status(self, job_id: str) -> dict[str, Any]:
         payload = self._request("GET", self._url("status", job_id))
+        if "id" in payload and payload["id"] != job_id:
+            raise RunpodApiError("RunPod /status returned a conflicting job id")
         status = str(payload.get("status") or "").strip().upper()
         if not status:
             raise RunpodApiError("RunPod /status response did not include status")
