@@ -257,6 +257,15 @@ worker-observed elapsed time. Provider invoices may report a different cost.
 The result tarball's digest is checked on readback before the job succeeds.
 Worker failures carry an `error_code` such as `environment_mismatch`.
 
+Live admission and dispatch check the lifetime of the artifact store's signed
+URLs. The provider window includes startup or queue time, runtime and
+transfer time. The control plane also leaves room for submit, a status check,
+the first cleanup request and clock skew. A window that exceeds the signed URL
+lifetime is refused before provider I/O. Serverless jobs send their overall
+queue and execution TTL as part of the provider policy. The existing
+900-second artifact default can refuse otherwise valid jobs, including the
+600-second examples. [Serverless request policy](https://docs.runpod.io/serverless/endpoints/send-requests#job-policy)
+
 The scientific Pod worker records the launch attempt before calling RunPod.
 Replay keeps that attempt and never issues another create. Beat checks due
 attempts and can terminate a Pod by its recorded ID or a unique, exact match
@@ -270,6 +279,10 @@ billable lifetime, Django holds the existing estimate until provider billing
 can settle it. The automatic recovery in this version covers Pod cleanup.
 Provider billing imports, recovery of a result lost with its worker,
 transfer URL renewal, and Serverless create recovery have separate gates.
+The Serverless status and cancel endpoints require the job ID returned by
+submit. A missing submit response can leave an allocated and billable job
+whose ID the controller does not have. Automatic replay or elapsed TTL cannot
+settle that cost. [Serverless request behavior](https://docs.runpod.io/serverless/endpoints/send-requests)
 
 
 ### Reinforcement-learning machine-key admission
