@@ -25,7 +25,7 @@ from django.db import transaction
 from django.utils import timezone as dj_timezone
 import pyarrow as pa
 
-from apps.orchestration import pod_attempts, scientific
+from apps.orchestration import pod_attempts, scientific, scientific_attempts, serverless_attempts
 from apps.orchestration.artifacts import (
     GZIP_CONTENT_TYPE,
     ArtifactConfigurationError,
@@ -107,21 +107,20 @@ def dispatch_offload(self, job_id: str) -> dict:
     if job.status == Job.Status.CANCELED:
         return {"status": "canceled"}
 
-    if job.operation == scientific.OPERATION:
-        if pod_attempts.has_attempt(job.id):
+    if job.operation == scientific.OPERATION and settings.OFFLOAD_EXECUTION_MODE == "runpod":
+        if scientific_attempts.has_attempt(job.id) or (job.kwargs_json.get("runpod") or {}).get("job_id"):
             return {"status": job.status}
-        if scientific.job_placement(job) == "pod":
-            started = dj_timezone.now()
-            claimed = Job.objects.filter(pk=job.pk, status=Job.Status.QUEUED).update(
-                status=Job.Status.RUNNING,
-                started_at=started,
-                celery_task_id=self.request.id or job.celery_task_id,
-                updated_at=started,
-            )
-            if claimed:
-                return run_offload_python(job_id)
-            job.refresh_from_db(fields=["status"])
-            return {"status": job.status}
+        started = dj_timezone.now()
+        claimed = Job.objects.filter(pk=job.pk, status=Job.Status.QUEUED).update(
+            status=Job.Status.RUNNING,
+            started_at=started,
+            celery_task_id=self.request.id or job.celery_task_id,
+            updated_at=started,
+        )
+        if claimed:
+            return run_offload_python(job_id)
+        job.refresh_from_db(fields=["status"])
+        return {"status": job.status}
 
     # Idempotency: another worker may already own a finished/running twin.
     twin = (
@@ -424,22 +423,25 @@ def _post_provenance(job, *, engine: str, agent_name: str, code_ref: str) -> Non
     )
 
 
-def _charge_remote_execution(
-    job, client: RunpodServerlessClient, remote_job_id: str, *, state: Mapping[str, Any] | None = None
-) -> None:
-    """Meter RunPod's billed execution time; a job that stopped early still ran."""
-    if job.cost_usd is not None:
-        return
+def _record_serverless_status(
+    attempt, client: RunpodServerlessClient, *, state: Mapping[str, Any] | None = None,
+) -> bool:
     if state is None or "executionTime" not in state:
         try:
-            state = client.status(remote_job_id)
-        except RunpodApiError as exc:
-            _append_log(job, f"[RunPod] execution time unavailable: {exc}")
-            job.save(update_fields=["logs", "updated_at"])
-            return
-    cost = scientific.cost_from_status(dict(state))
-    if cost is not None:
-        scientific.charge(job, cost)
+            state = client.status(attempt.provider_id)
+        except RunpodApiError:
+            logger.warning("Serverless status unavailable for scientific attempt %s", attempt.id)
+            return False
+    return serverless_attempts.observe(attempt, state)
+
+
+def _serverless_client(endpoint_id: str) -> RunpodServerlessClient:
+    return RunpodServerlessClient(
+        api_key=settings.RUNPOD_API_KEY,
+        endpoint_id=endpoint_id,
+        base_url=settings.RUNPOD_API_BASE,
+        timeout_seconds=settings.RUNPOD_REQUEST_TIMEOUT_SECONDS,
+    )
 
 
 def _run_runpod_offload(job_id: str) -> dict[str, str]:
@@ -449,8 +451,11 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
     if job.status == Job.Status.CANCELED:
         return {"status": "canceled"}
     remote_job_id: str | None = None
+    attempt = None
     is_scientific = job.operation == scientific.OPERATION
-    if is_scientific and pod_attempts.has_attempt(job.id):
+    if is_scientific and (
+        scientific_attempts.has_attempt(job.id) or (job.kwargs_json.get("runpod") or {}).get("job_id")
+    ):
         return {"status": job.status}
     if is_scientific and scientific.job_placement(job) == "pod":
         return _run_runpod_pod(job)
@@ -465,9 +470,9 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
             if is_scientific
             else store.output_key(job.tenant_id, job.operation_id)
         )
-        endpoint_id = _runpod_endpoint_id(job.operation)
+        endpoint_id = _runpod_endpoint_id(job.operation).strip()
         image_digest = _runpod_image_digest(job.operation)
-        if not endpoint_id:
+        if not endpoint_id or (is_scientific and len(endpoint_id) > 128):
             raise RunpodConfigurationError(
                 "RunPod endpoint id is required for the selected operation"
             )
@@ -475,17 +480,32 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
             raise RunpodConfigurationError(
                 "RunPod worker image digest is required for provenance"
             )
-        client = RunpodServerlessClient(
-            api_key=settings.RUNPOD_API_KEY,
-            endpoint_id=endpoint_id,
-            base_url=settings.RUNPOD_API_BASE,
-            timeout_seconds=settings.RUNPOD_REQUEST_TIMEOUT_SECONDS,
-        )
+        client = _serverless_client(endpoint_id)
         if is_scientific:
-            submitted = client.submit(
-                scientific.runpod_input(job, store=store, output_artifact_key=output_artifact_key),
-                policy=scientific.runpod_policy(job),
+            rate = scientific.serverless_rate(job)
+            payload = scientific.runpod_input(
+                job, store=store, output_artifact_key=output_artifact_key, price=rate,
             )
+            policy = scientific.runpod_policy(job)
+            attempt = serverless_attempts.claim_launch(job, endpoint_id, rate)
+            if attempt is None:
+                job.refresh_from_db(fields=["status"])
+                return {"status": job.status}
+            payload["attempt_id"] = str(attempt.id)
+            try:
+                submitted = client.submit(payload, policy=policy)
+                scientific_attempts.record_provider_id(attempt, submitted.job_id)
+            except (RunpodApiError, scientific_attempts.InvalidProviderIdentity) as exc:
+                # RunPod documents HTTP 401 as request authentication refusal.
+                # Transport loss, malformed acknowledgements, and other responses stay open.
+                if isinstance(exc, RunpodApiError) and exc.status_code == 401:
+                    serverless_attempts.decline(attempt)
+                    job.refresh_from_db(fields=["status"])
+                    return {"status": job.status}
+                return _fail_job(
+                    job_id, "The RunPod Serverless submission outcome is unknown",
+                    log_prefix="RunPod", error_code="serverless_submit_outcome_unknown",
+                )
         else:
             submitted = client.submit(
                 _runpod_input(job, store=store, output_artifact_key=output_artifact_key)
@@ -553,6 +573,7 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
         RunpodApiError,
         RunpodConfigurationError,
         RunpodTimeoutError,
+        scientific.PricingUnavailable,
     ) as exc:
         error_msg = str(exc)
         # If job was cancelled, return canceled status instead of failing
@@ -566,15 +587,15 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
                 except RunpodApiError as cancel_exc:
                     _append_log(job, f"[RunPod] remote cancel failed: {cancel_exc}")
                     job.save(update_fields=["logs", "updated_at"])
-                if is_scientific:
-                    _charge_remote_execution(job, client, remote_job_id)
+                if attempt is not None:
+                    _record_serverless_status(attempt, client)
                 return {"status": "canceled"}
-        if remote_job_id is not None and is_scientific:
-            _charge_remote_execution(job, client, remote_job_id)
+        if attempt is not None and remote_job_id is not None:
+            _record_serverless_status(attempt, client)
         return _fail_job(job_id, error_msg, log_prefix="RunPod")
 
-    if is_scientific:
-        _charge_remote_execution(job, client, remote_job_id, state=result)
+    if attempt is not None:
+        _record_serverless_status(attempt, client, state=result)
     return _complete_runpod(
         job,
         store,
@@ -585,6 +606,26 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
         engine="runpod-serverless",
         image_digest=image_digest,
     )
+
+
+@shared_task(name="apps.orchestration.tasks.sweep_scientific_serverless")
+def sweep_scientific_serverless() -> int:
+    """Poll acknowledged Jobs using the endpoint and ID stored before worker loss."""
+    pending = list(serverless_attempts.due_attempts().order_by("reconcile_after", "id")[
+        :serverless_attempts.RECONCILE_BATCH_SIZE
+    ])
+    reconciled = 0
+    for attempt in pending:
+        if not serverless_attempts.claim_status_poll(attempt):
+            continue
+        try:
+            client = _serverless_client(attempt.endpoint_id)
+        except RunpodConfigurationError:
+            logger.warning("Serverless recovery unavailable for scientific attempt %s", attempt.id)
+            break
+        reconciled += _record_serverless_status(attempt, client)
+    serverless_attempts.fail_expired_workers()
+    return reconciled
 
 
 class _PodJobCanceled(Exception):
@@ -961,7 +1002,7 @@ def _run_r_offload(job_id: str) -> dict[str, str]:
 
 @shared_task(name="apps.orchestration.tasks.cancel_job_task")
 def cancel_job_task(job_id: str) -> dict:
-    from apps.orchestration.models import Job
+    from apps.orchestration.models import Job, ScientificAttempt
     from celery import current_app
 
     job = Job.objects.filter(id=job_id).first()
@@ -969,23 +1010,19 @@ def cancel_job_task(job_id: str) -> dict:
         return {"error": "missing"}
     if job.celery_task_id:
         current_app.control.revoke(job.celery_task_id, terminate=False)
-    remote_job_id = (job.kwargs_json.get("runpod") or {}).get("job_id")
+    runpod_metadata = job.kwargs_json.get("runpod") or {}
+    remote_job_id = runpod_metadata.get("job_id")
+    endpoint_id = runpod_metadata.get("endpoint_id") or _runpod_endpoint_id(job.operation)
+    if job.operation == scientific.OPERATION:
+        attempt = ScientificAttempt.objects.filter(
+            job_id=job.id, placement=ScientificAttempt.Placement.SERVERLESS,
+        ).first()
+        if attempt is not None:
+            remote_job_id = attempt.provider_id
+            endpoint_id = attempt.endpoint_id
     if remote_job_id and settings.OFFLOAD_EXECUTION_MODE == "runpod":
         try:
-            runpod_metadata = job.kwargs_json.get("runpod") or {}
-            persisted_endpoint = (
-                runpod_metadata.get("endpoint_id")
-                if isinstance(runpod_metadata, Mapping)
-                else ""
-            )
-            RunpodServerlessClient(
-                api_key=settings.RUNPOD_API_KEY,
-                endpoint_id=str(
-                    persisted_endpoint or _runpod_endpoint_id(job.operation)
-                ),
-                base_url=settings.RUNPOD_API_BASE,
-                timeout_seconds=settings.RUNPOD_REQUEST_TIMEOUT_SECONDS,
-            ).cancel(str(remote_job_id))
+            _serverless_client(str(endpoint_id)).cancel(str(remote_job_id))
         except (RunpodApiError, RunpodConfigurationError) as exc:
             _append_log(job, f"[RunPod] remote cancel deferred: {exc}")
     job.status = Job.Status.CANCELED
@@ -1008,7 +1045,9 @@ def re_run_job(job_id: str) -> dict:
 
     with transaction.atomic():
         job = Job.objects.select_for_update().get(id=job_id)
-        if job.operation == scientific.OPERATION and pod_attempts.has_attempt(job.id):
+        if job.operation == scientific.OPERATION and (
+            scientific_attempts.has_attempt(job.id) or (job.kwargs_json.get("runpod") or {}).get("job_id")
+        ):
             return {"job_id": str(job.id), "status": job.status, "celery_task_id": job.celery_task_id}
         job.status = Job.Status.QUEUED
         job.error = ""

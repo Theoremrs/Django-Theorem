@@ -274,15 +274,36 @@ leaves the obligation open. Keep the configured account available for recovery
 until its attempts are reconciled. [Pod listing](https://docs.runpod.io/api-reference-v2/pods/list-pods) · [Pod termination](https://docs.runpod.io/api-reference-v2/pods/terminate-a-pod)
 
 A finished job can still report `provider_cleanup_pending` or
-`provider_cost_pending`. When recovery confirms cleanup without the original
-billable lifetime, Django holds the existing estimate until provider billing
-can settle it. The automatic recovery in this version covers Pod cleanup.
-Provider billing imports, recovery of a result lost with its worker,
-transfer URL renewal, and Serverless create recovery have separate gates.
-The Serverless status and cancel endpoints require the job ID returned by
-submit. A missing submit response can leave an allocated and billable job
-whose ID the controller does not have. Automatic replay or elapsed TTL cannot
-settle that cost. [Serverless request behavior](https://docs.runpod.io/serverless/endpoints/send-requests)
+`provider_cost_pending`. Django keeps the existing estimate if Pod recovery
+confirms termination without the original billable lifetime.
+
+For scientific Serverless, Django saves the attempt, endpoint and quoted USD
+rate before sending `/run` with the attempt ID for audit correlation. It binds
+the provider job ID to one attempt per endpoint as soon as it receives it.
+Subsequent deliveries keep the original attempt. Beat reads
+`/status` using that endpoint and ID and settles from terminal
+`executionTime` at the saved rate. A lost submit acknowledgement, timeout,
+expired TTL or missing meter leaves the estimate outstanding. A documented
+HTTP 401 submit refusal releases the estimate without debiting usage.
+The job API exposes `provider_attempt_id` and `provider_disposition` alongside
+the existing cost and cleanup flags. Existing workers and their in-flight
+jobs need to drain before this change controls all scientific submissions.
+[Serverless request behavior](https://docs.runpod.io/serverless/endpoints/send-requests) · [Serverless operations](https://docs.runpod.io/serverless/endpoints/operation-reference)
+
+After the provider window, a Django operator can settle an unresolved
+Serverless attempt with verified provider evidence. Run
+`python manage.py resolve_scientific_serverless_attempt <attempt_id> <receipt.json>`.
+The receipt names the matching `attempt_id` and `endpoint_id`, an evidence
+`source`, and `resolution` of `no_allocation` or `metered`. For `metered`, include
+a USD decimal string in `cost_usd` with up to six decimal places and the
+`provider_id` if it is already known or the receipt establishes it. For
+`no_allocation`, leave both fields unset. The operator retains the receipt in
+the audit record. Django stores its SHA-256 and disposition, and replaces the
+estimate with any confirmed debit in the same transaction. Replaying the
+same bytes is safe. A different receipt for a settled attempt is refused.
+
+Provider invoice imports, worker result recovery and transfer URL renewal
+remain separate work.
 
 
 ### Reinforcement-learning machine-key admission

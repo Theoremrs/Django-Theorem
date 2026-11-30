@@ -34,7 +34,7 @@ from apps.orchestration.artifacts import (
     is_sha256_digest,
 )
 from apps.orchestration.dispatch import is_r_operation, publish_offload
-from apps.orchestration.models import Job, ScientificPodAttempt
+from apps.orchestration.models import Job, ScientificAttempt
 from apps.orchestration.tasks import cancel_job_task
 from apps.tenancy.models import Tenant
 
@@ -118,6 +118,8 @@ class JobStatusResponse(Schema):
     error_code: str = ""
     logs: str = ""
     cost_usd: float | None = None
+    provider_attempt_id: UUID | None = None
+    provider_disposition: str = ""
     provider_cleanup_pending: bool = False
     provider_cost_pending: bool = False
 
@@ -323,14 +325,18 @@ def invoke_offload(request, body: InvokeRequest):
         _enforce_concurrent_job_quota(tenant_id)
         estimate = None
         if scientific_params is not None:
+            placement = scientific.placement(scientific_params.resources)
             try:
-                estimate = scientific.estimate_usd(scientific_params)
+                rate = scientific.price_per_second() if placement == "serverless" else None
+                estimate = scientific.estimate_usd(scientific_params, serverless_price=rate)
                 scientific.enforce_budget(tenant_id, estimate, scientific_params)
             except scientific.PricingUnavailable as exc:
                 raise HttpError(503, str(exc)) from exc
             except scientific.BudgetExceeded as exc:
                 raise HttpError(402, str(exc)) from exc
-            values["scientific_placement"] = scientific.placement(scientific_params.resources)
+            values["scientific_placement"] = placement
+            if rate is not None:
+                values["scientific_serverless_rate"] = str(rate)
         job = Job.objects.create(
             tenant_id=tenant_id,
             operation=body.operation,
@@ -348,11 +354,17 @@ def invoke_offload(request, body: InvokeRequest):
 def get_offload_job(request, job_id: UUID):
     principal = require_machine_key(request, scope=OFFLOAD_READ_SCOPE)
     job = get_object_or_404(Job, id=job_id, tenant_id=principal.tenant.id)
-    pending_attempt = None
-    if job.operation == scientific.OPERATION and job.status not in ACTIVE_JOB_STATUSES:
-        pending_attempt = ScientificPodAttempt.objects.filter(
-            job_id=job.id, closed_at__isnull=True,
-        ).values("terminated_at").first()
+    attempt = None
+    if job.operation == scientific.OPERATION:
+        attempt = ScientificAttempt.objects.filter(job_id=job.id).first()
+    active = job.status in ACTIVE_JOB_STATUSES
+    pending = attempt is not None and attempt.closed_at is None
+    disposition = attempt.disposition if attempt else ""
+    if pending and attempt.placement == ScientificAttempt.Placement.SERVERLESS:
+        if active:
+            disposition = "acknowledged" if attempt.provider_id else "submission_unacknowledged"
+        else:
+            disposition = "cost_pending" if attempt.provider_id else "submission_unknown"
     output = None
     if job.status == Job.Status.SUCCEEDED and job.output_payload_digest:
         download_url = ""
@@ -379,8 +391,13 @@ def get_offload_job(request, job_id: UUID):
         error_code=job.error_code,
         logs=job.logs,
         cost_usd=None if job.cost_usd is None else float(job.cost_usd),
-        provider_cleanup_pending=pending_attempt is not None and pending_attempt["terminated_at"] is None,
-        provider_cost_pending=pending_attempt is not None,
+        provider_attempt_id=attempt.id if attempt else None,
+        provider_disposition=disposition,
+        provider_cleanup_pending=(
+            pending and not active and attempt.placement == ScientificAttempt.Placement.POD
+            and attempt.terminated_at is None
+        ),
+        provider_cost_pending=pending and not active,
     )
 
 

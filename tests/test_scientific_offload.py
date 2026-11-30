@@ -237,6 +237,7 @@ def test_invoke_queues_an_uploaded_bundle_and_records_its_estimate(client, s3, q
     job = Job.objects.get(id=data["job_id"])
     assert job.estimated_cost_usd == Decimal(PRICE) * 600
     assert job.kwargs_json["params"]["lock_digest"] == LOCK_DIGEST
+    assert job.kwargs_json["scientific_serverless_rate"] == PRICE
     assert queued == [str(job.id)]
 
 
@@ -699,7 +700,9 @@ def test_runpod_task_refuses_a_result_whose_digest_differs(client, s3, runpod, p
 
 @pytest.mark.django_db
 @override_settings(**RUNPOD)
-def test_runpod_task_cancels_the_remote_job_when_cancelled_while_polling(client, s3, runpod, provenance):
+def test_runpod_task_cancels_the_remote_job_when_cancelled_while_polling(
+    client, s3, runpod, provenance, monkeypatch,
+):
     s3.objects[_content_key(client.tenant)] = BUNDLE
 
     def wait(self, job_id, **kwargs):
@@ -707,7 +710,7 @@ def test_runpod_task_cancels_the_remote_job_when_cancelled_while_polling(client,
         kwargs["on_update"]({"status": "IN_PROGRESS"})
         raise AssertionError("polling must stop once the job is cancelled")
 
-    runpod.wait = wait
+    monkeypatch.setattr(runpod, "wait", wait)
     job = _running_job(client.tenant)
 
     assert run_offload_python(str(job.id)) == {"status": "canceled"}
@@ -909,19 +912,19 @@ def test_lost_pod_create_is_observed_without_another_launch(client, s3, pods, mo
     run_offload_python(str(job.id))
 
     assert len(creates) == 1
-    from apps.orchestration.models import ScientificPodAttempt
+    from apps.orchestration.models import ScientificAttempt
     from apps.orchestration.tasks import sweep_scientific_pods
 
-    attempt = ScientificPodAttempt.objects.get(job=job)
+    attempt = ScientificAttempt.objects.get(job=job)
     assert attempt.provider_name == creates[0]
     assert scientific.reserved_usd(client.tenant.id) == Decimal("0.264000")
-    ScientificPodAttempt.objects.filter(job=job).update(reconcile_after=timezone.now() - timedelta(seconds=1))
+    ScientificAttempt.objects.filter(job=job).update(reconcile_after=timezone.now() - timedelta(seconds=1))
     sweep_scientific_pods()
     assert terminations == []
     assert scientific.reserved_usd(client.tenant.id) == Decimal("0.264000")
 
     observed = True
-    ScientificPodAttempt.objects.filter(job=job).update(reconcile_after=timezone.now() - timedelta(seconds=1))
+    ScientificAttempt.objects.filter(job=job).update(reconcile_after=timezone.now() - timedelta(seconds=1))
     sweep_scientific_pods()
 
     assert terminations == ["recovered-pod"]
@@ -957,11 +960,11 @@ def test_termination_failures_hold_liability_until_cleanup_succeeds(client, s3, 
     assert scientific.reserved_usd(client.tenant.id) == Decimal("0.264000")
     assert client.get(f"/internal/offload/{job.id}").json()["provider_cleanup_pending"] is True
 
-    from apps.orchestration.models import ScientificPodAttempt
+    from apps.orchestration.models import ScientificAttempt
     from apps.orchestration.tasks import sweep_scientific_pods
 
     refuse = False
-    ScientificPodAttempt.objects.filter(job=job).update(reconcile_after=timezone.now() - timedelta(seconds=1))
+    ScientificAttempt.objects.filter(job=job).update(reconcile_after=timezone.now() - timedelta(seconds=1))
     sweep_scientific_pods()
     job.refresh_from_db()
     assert job.cost_usd is None
@@ -979,12 +982,12 @@ def test_termination_failures_hold_liability_until_cleanup_succeeds(client, s3, 
 @pytest.mark.django_db
 @override_settings(**POD)
 def test_sweep_retires_a_pod_from_a_crashed_worker(client, pods, monkeypatch):
-    from apps.orchestration.models import ScientificPodAttempt
+    from apps.orchestration.models import ScientificAttempt
     from apps.orchestration.tasks import sweep_scientific_pods
 
     job = _running_job(client.tenant, resources=POD_RESOURCES)
     started = timezone.now() - timedelta(hours=1)
-    ScientificPodAttempt.objects.create(
+    ScientificAttempt.objects.create(
         job=job,
         provider_id="abandoned-pod",
         quoted_hourly_usd=Decimal("0.72"),
@@ -1083,3 +1086,313 @@ def test_a_pod_pulls_a_private_image_with_the_registry_credential(client, s3, po
     run_offload_python(str(job.id))
 
     assert pods.instances[0].created["registry"] == "reg-fly"
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_serverless_lost_ack_holds_credit_and_never_reposts(client, s3, runpod, monkeypatch):
+    from apps.orchestration.runpod import RunpodApiError
+
+    requests = []
+
+    def submit(self, payload, **kwargs):
+        requests.append(self.endpoint_id)
+        raise RunpodApiError("response lost after POST")
+
+    monkeypatch.setattr(runpod, "submit", submit)
+    job = _running_job(client.tenant)
+
+    assert run_offload_python(str(job.id)) ["status"] == "failed"
+    assert run_offload_python(str(job.id)) ["status"] == "failed"
+    assert requests == ["scientific-endpoint"]
+    job.refresh_from_db()
+    assert job.cost_usd is None
+    assert job.error_code == "serverless_submit_outcome_unknown"
+    assert scientific.reserved_usd(client.tenant.id) == job.estimated_cost_usd
+    assert scientific.month_spend_usd() == job.estimated_cost_usd
+    assert not Usage.objects.filter(tenant=client.tenant).exists()
+    status = client.get(f"/internal/offload/{job.id}").json()
+    assert status["provider_cost_pending"] is True
+    assert status["provider_disposition"] == "submission_unknown"
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_serverless_auth_decline_releases_credit_without_debit(client, s3, runpod, monkeypatch):
+    from apps.orchestration.runpod import RunpodApiError
+
+    def submit(self, payload, **kwargs):
+        error = RunpodApiError("RunPod refused authentication")
+        error.status_code = 401
+        raise error
+
+    monkeypatch.setattr(runpod, "submit", submit)
+    job = _running_job(client.tenant)
+
+    assert run_offload_python(str(job.id)) ["status"] == "failed"
+    job.refresh_from_db()
+    assert job.error_code == "serverless_submit_declined"
+    assert job.cost_usd is None
+    assert scientific.reserved_usd(client.tenant.id) == 0
+    assert not Usage.objects.filter(tenant=client.tenant).exists()
+    status = client.get(f"/internal/offload/{job.id}").json()
+    assert status["provider_cost_pending"] is False
+    assert status["provider_disposition"] == "provider_declined"
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_serverless_concurrent_worker_sees_committed_attempt_before_post(client, s3, runpod, monkeypatch):
+    from apps.orchestration.models import ScientificAttempt
+    from apps.orchestration.runpod import RunpodApiError
+
+    if connection.vendor != "postgresql":
+        pytest.skip("concurrent paid launch qualification requires PostgreSQL")
+    job = _running_job(client.tenant)
+    posting, release = Event(), Event()
+    requests = []
+
+    def submit(self, payload, **kwargs):
+        requests.append((self.endpoint_id, payload["attempt_id"]))
+        posting.set()
+        assert release.wait(timeout=5)
+        raise RunpodApiError("upstream error", status_code=503)
+
+    def deliver():
+        close_old_connections()
+        try:
+            return run_offload_python(str(job.id))
+        finally:
+            close_old_connections()
+
+    monkeypatch.setattr(runpod, "submit", submit)
+    with ThreadPoolExecutor() as pool:
+        started = pool.submit(deliver)
+        try:
+            assert posting.wait(timeout=5)
+            attempt = ScientificAttempt.objects.get(job=job)
+            assert attempt.provider_id == ""
+            assert attempt.quoted_per_second_usd == PRICE
+            assert deliver() == {"status": "running"}
+        finally:
+            release.set()
+        assert started.result(timeout=5)["status"] == "failed"
+    assert requests == [("scientific-endpoint", str(attempt.id))]
+    assert scientific.month_spend_usd() == job.estimated_cost_usd
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_serverless_restarts_from_known_id_and_original_rate(client, s3, runpod, monkeypatch):
+    from apps.orchestration.models import ScientificAttempt
+    from apps.orchestration.runpod import RunpodApiError
+    from apps.orchestration.tasks import sweep_scientific_serverless
+
+    job = _running_job(client.tenant)
+
+    def interrupted(self, job_id, **kwargs):
+        raise RuntimeError("worker stopped after recording provider ID")
+
+    monkeypatch.setattr(runpod, "wait", interrupted)
+    with pytest.raises(RuntimeError, match="worker stopped"):
+        run_offload_python(str(job.id))
+
+    attempt = ScientificAttempt.objects.get(job=job)
+    assert attempt.provider_id == "rp-remote-1"
+    assert attempt.endpoint_id == "scientific-endpoint"
+    assert scientific.reserved_usd(client.tenant.id) == job.estimated_cost_usd
+    assert run_offload_python(str(job.id)) == {"status": "running"}
+    assert len([instance for instance in runpod.instances if instance.submitted]) == 1
+
+    polls = []
+    statuses = iter([
+        RunpodApiError("provider receipt expired or not found", status_code=404),
+        {"status": "IN_PROGRESS", "executionTime": 1_000},
+        {"status": "FAILED"},
+        {"status": "FAILED", "executionTime": 2_500},
+    ])
+
+    def get_status(self, job_id):
+        polls.append((self.endpoint_id, job_id))
+        status = next(statuses)
+        if isinstance(status, RunpodApiError):
+            raise status
+        return status
+
+    def due():
+        ScientificAttempt.objects.filter(pk=attempt.id).update(
+            reconcile_after=timezone.now() - timedelta(seconds=1),
+            provider_deadline=timezone.now() - timedelta(seconds=1),
+        )
+
+    monkeypatch.setattr(runpod, "status", get_status)
+    with override_settings(RUNPOD_SCIENTIFIC_ENDPOINT_ID="replacement", RUNPOD_SCIENTIFIC_PRICE_PER_SECOND_USD="1"):
+        for _ in range(3):
+            due()
+            assert sweep_scientific_serverless() == 0
+            assert scientific.reserved_usd(client.tenant.id) == job.estimated_cost_usd
+            assert not Usage.objects.filter(tenant=client.tenant).exists()
+        due()
+        assert sweep_scientific_serverless() == 1
+        assert sweep_scientific_serverless() == 0
+
+    assert polls == [("scientific-endpoint", "rp-remote-1")] * 4
+    job.refresh_from_db()
+    attempt.refresh_from_db()
+    assert job.status == Job.Status.FAILED
+    assert job.error_code == "worker_outcome_unknown"
+    assert job.cost_usd == Decimal("0.001000")
+    assert Usage.objects.get(tenant=client.tenant).counters["credit_usd_micros"] == 1_000
+    assert attempt.disposition == ScientificAttempt.Disposition.METERED
+    assert scientific.month_spend_usd() == job.cost_usd
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+@pytest.mark.parametrize("resolution", ["no_allocation", "metered"])
+def test_serverless_unknown_id_operator_receipt_is_bound_and_replayable(
+    client, s3, runpod, monkeypatch, tmp_path, resolution,
+):
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+
+    from apps.orchestration.models import ScientificAttempt
+    from apps.orchestration.runpod import RunpodApiError
+    from apps.orchestration.tasks import sweep_scientific_serverless
+
+    job = _running_job(client.tenant)
+
+    def lost_ack(self, payload, **kwargs):
+        raise RunpodApiError("connection reset after submit")
+
+    monkeypatch.setattr(runpod, "submit", lost_ack)
+    assert run_offload_python(str(job.id))["status"] == "failed"
+    attempt = ScientificAttempt.objects.get(job=job)
+    assert sweep_scientific_serverless() == 0
+    assert len(runpod.instances) == 1
+    receipt = {
+        "attempt_id": str(attempt.id),
+        "endpoint_id": attempt.endpoint_id,
+        "resolution": resolution,
+        "source": "operator-retained provider reconciliation receipt 1",
+    }
+    if resolution == "metered":
+        receipt |= {"provider_id": "rp-discovered-id", "cost_usd": "0.031250"}
+    record = tmp_path / "resolution.json"
+    record.write_text(json.dumps(receipt))
+
+    def resolve(path=record):
+        call_command("resolve_scientific_serverless_attempt", str(attempt.id), str(path), stdout=io.StringIO())
+
+    with pytest.raises(CommandError, match="still within its provider window"):
+        resolve()
+    ScientificAttempt.objects.filter(pk=attempt.id).update(provider_deadline=timezone.now() - timedelta(seconds=1))
+    different = tmp_path / "different.json"
+    different.write_text(json.dumps(receipt | {"attempt_id": str(uuid.uuid4())}))
+    with pytest.raises(CommandError, match="identify this attempt"):
+        resolve(different)
+
+    if connection.vendor == "postgresql":
+        def replay():
+            close_old_connections()
+            try:
+                resolve()
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for response in [pool.submit(replay), pool.submit(replay)]:
+                response.result(timeout=5)
+    else:
+        resolve()
+        resolve()
+    different.write_text(json.dumps(receipt | {"source": "a different immutable receipt"}))
+    with pytest.raises(CommandError, match="different settlement"):
+        resolve(different)
+
+    job.refresh_from_db()
+    attempt.refresh_from_db()
+    assert attempt.evidence_sha256 == hashlib.sha256(record.read_bytes()).hexdigest()
+    assert attempt.closed_at is not None
+    assert scientific.reserved_usd(client.tenant.id) == 0
+    assert scientific.month_spend_usd() == (job.cost_usd or 0)
+    if resolution == "metered":
+        assert attempt.disposition == ScientificAttempt.Disposition.OPERATOR_METERED
+        assert attempt.provider_id == "rp-discovered-id"
+        assert job.cost_usd == Decimal("0.031250")
+        assert Usage.objects.get(tenant=client.tenant).counters["credit_usd_micros"] == 31_250
+    else:
+        assert attempt.disposition == ScientificAttempt.Disposition.NO_ALLOCATION
+        assert job.cost_usd is None
+        assert not Usage.objects.filter(tenant=client.tenant).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_serverless_crash_before_ack_expires_job_but_retains_stake(client, s3, runpod, monkeypatch):
+    from apps.orchestration.models import ScientificAttempt
+    from apps.orchestration.tasks import sweep_scientific_serverless
+
+    job = _running_job(client.tenant)
+
+    def interrupted(self, payload, **kwargs):
+        raise RuntimeError("worker stopped without knowing the submit outcome")
+
+    monkeypatch.setattr(runpod, "submit", interrupted)
+    with pytest.raises(RuntimeError, match="worker stopped"):
+        run_offload_python(str(job.id))
+    assert run_offload_python(str(job.id)) == {"status": "running"}
+    ScientificAttempt.objects.filter(job=job).update(provider_deadline=timezone.now() - timedelta(seconds=1))
+    assert sweep_scientific_serverless() == 0
+    job.refresh_from_db()
+    assert job.status == Job.Status.FAILED
+    assert job.error_code == "serverless_submit_outcome_unknown"
+    assert len(runpod.instances) == 1
+    assert scientific.reserved_usd(client.tenant.id) == job.estimated_cost_usd
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_serverless_never_launches_with_an_admitted_zero_rate(client, s3, runpod):
+    job = _running_job(client.tenant)
+    job.kwargs_json["scientific_serverless_rate"] = "0"
+    job.save(update_fields=["kwargs_json"])
+
+    assert run_offload_python(str(job.id))["status"] == "failed"
+    assert not any(instance.submitted for instance in runpod.instances)
+    assert scientific.reserved_usd(client.tenant.id) == 0
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_serverless_provider_id_cannot_settle_two_attempts(client, s3, runpod, monkeypatch, tmp_path):
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+
+    from apps.orchestration.models import ScientificAttempt
+
+    monkeypatch.setattr(runpod, "finish", lambda self, _: {
+        "status": "FAILED", "executionTime": 2_500, "error": "worker failed",
+    }, raising=False)
+    first, second = _running_job(client.tenant), _running_job(client.tenant)
+    assert run_offload_python(str(first.id))["status"] == "failed"
+    assert run_offload_python(str(second.id))["status"] == "failed"
+    stored = ScientificAttempt.objects.get(job=first)
+    outstanding = ScientificAttempt.objects.get(job=second)
+    second.refresh_from_db()
+    assert stored.provider_id == "rp-remote-1"
+    assert outstanding.provider_id == ""
+    assert second.error_code == "serverless_submit_outcome_unknown"
+    assert scientific.reserved_usd(client.tenant.id) == second.estimated_cost_usd
+    assert Usage.objects.get(tenant=client.tenant).counters["credit_usd_micros"] == 1_000
+
+    ScientificAttempt.objects.filter(pk=outstanding.id).update(provider_deadline=timezone.now() - timedelta(seconds=1))
+    receipt = tmp_path / "duplicate-provider-receipt.json"
+    receipt.write_text(json.dumps({
+        "attempt_id": str(outstanding.id), "endpoint_id": outstanding.endpoint_id,
+        "resolution": "metered", "source": "provider receipt", "provider_id": stored.provider_id,
+        "cost_usd": "0.001000",
+    }))
+    with pytest.raises(CommandError, match="already bound to another attempt"):
+        call_command("resolve_scientific_serverless_attempt", str(outstanding.id), str(receipt))
+    assert Usage.objects.get(tenant=client.tenant).counters["credit_usd_micros"] == 1_000

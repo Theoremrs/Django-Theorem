@@ -13,67 +13,49 @@ from django.utils import timezone
 
 from theorem_control.rl.runpod import RunpodPodApiError, RunpodPodClient
 
-from . import scientific
-from .models import Job, ScientificPodAttempt
+from . import scientific, scientific_attempts
+from .models import Job, ScientificAttempt
 
 logger = logging.getLogger(__name__)
 
 RECONCILE_BATCH_SIZE = 25
 
 
-def has_attempt(job_id) -> bool:
-    return ScientificPodAttempt.objects.filter(job_id=job_id).exists()
-
-
-def claim_launch(job: Job, quoted_hourly_usd: Decimal) -> ScientificPodAttempt | None:
-    """Reserve the only create attempt before making the provider request."""
-    with transaction.atomic(durable=True):
-        locked = Job.objects.select_for_update().get(pk=job.pk)
-        if locked.status != Job.Status.RUNNING:
-            return None
-        started = timezone.now()
-        attempt, created = ScientificPodAttempt.objects.get_or_create(
-            job=locked,
-            defaults={
-                "quoted_hourly_usd": quoted_hourly_usd,
-                "started_at": started,
-                "reconcile_after": started + timedelta(seconds=scientific.pod_deadline_seconds(job)),
-            },
-        )
-        return attempt if created else None
-
-
-def record_provider_id(attempt: ScientificPodAttempt, provider_id: str) -> None:
-    """Persist a returned or observed resource ID before acting on it."""
-    if len(provider_id) > 128:
-        raise RunpodPodApiError("RunPod returned an oversized Pod identifier")
-    ScientificPodAttempt.objects.filter(pk=attempt.pk, provider_id="").update(
-        provider_id=provider_id,
+def claim_launch(job: Job, quoted_hourly_usd: Decimal) -> ScientificAttempt | None:
+    return scientific_attempts.claim_launch(
+        job,
+        quoted_hourly_usd=quoted_hourly_usd,
+        reconcile_after=timezone.now() + timedelta(seconds=scientific.pod_deadline_seconds(job)),
     )
-    attempt.refresh_from_db(fields=["provider_id"])
-    if attempt.provider_id != provider_id:
-        raise RunpodPodApiError("RunPod returned a conflicting Pod identifier")
 
 
-def mark_due(attempt: ScientificPodAttempt) -> None:
+def record_provider_id(attempt: ScientificAttempt, provider_id: str) -> None:
+    try:
+        scientific_attempts.record_provider_id(attempt, provider_id)
+    except scientific_attempts.InvalidProviderIdentity as exc:
+        raise RunpodPodApiError(str(exc)) from exc
+
+
+def mark_due(attempt: ScientificAttempt) -> None:
     """Advance normal worker cleanup without replacing a sweeper's claim."""
-    ScientificPodAttempt.objects.filter(
+    ScientificAttempt.objects.filter(
         pk=attempt.pk, closed_at__isnull=True, reconcile_after=attempt.reconcile_after,
     ).update(reconcile_after=Now())
 
 
-def close_without_resource(attempt: ScientificPodAttempt) -> None:
-    ScientificPodAttempt.objects.filter(pk=attempt.pk, provider_id="").update(closed_at=Now())
+def close_without_resource(attempt: ScientificAttempt) -> None:
+    ScientificAttempt.objects.filter(pk=attempt.pk, provider_id="").update(closed_at=Now())
 
 
 def due_attempts():
-    return ScientificPodAttempt.objects.filter(
+    return ScientificAttempt.objects.filter(
+        placement=ScientificAttempt.Placement.POD,
         closed_at__isnull=True, terminated_at__isnull=True, reconcile_after__lte=Now(),
     )
 
 
 def reconcile(
-    attempt: ScientificPodAttempt, client: RunpodPodClient, *, observed: dict | None = None,
+    attempt: ScientificAttempt, client: RunpodPodClient, *, observed: dict | None = None,
 ) -> bool:
     """Observe ambiguous creates and settle only after confirmed termination."""
     delay = timedelta(seconds=max(
@@ -107,11 +89,12 @@ def reconcile(
     stopped = timezone.now()
     meter = original_worker and acknowledged
     with transaction.atomic():
-        published = ScientificPodAttempt.objects.filter(
+        published = ScientificAttempt.objects.filter(
             pk=attempt.pk, closed_at__isnull=True, terminated_at__isnull=True,
         ).update(
             terminated_at=stopped,
             closed_at=stopped if meter else None,
+            disposition=ScientificAttempt.Disposition.METERED if meter else "",
         )
         if not published:
             return False
