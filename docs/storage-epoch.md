@@ -1,0 +1,29 @@
+# Hosted storage epoch registry
+
+Django operators use `manage.py storage_epoch` to reserve and activate an environment on a specific storage destination. Install the registry on a PostgreSQL cluster with its own backup, restore and administrative boundary. The routing database keeps its existing placement owner. The registry uses explicit operator connections and does not join the Django migration graph.
+
+## Connections
+
+Set `STORAGE_EPOCH_REGISTRY_DSN` to the registry operator connection and `STORAGE_EPOCH_CATALOG_PROBE_DSN` to a read-only connection to the offline destination. Both require verified TLS, explicit database names and direct connections. Mount trust roots and credentials outside recoverable application data. The operator needs to read `pg_control_system()` on the relevant clusters. Installation refuses the catalog and registry sharing a PostgreSQL system identifier and refuses the registry sharing the Django PostgreSQL cluster.
+
+Run `manage.py storage_epoch install` once, or again to verify/install the same schema. Preprovision a dedicated PostgreSQL LOGIN NOINHERIT role in the registry for each destination instance. It must have no membership, administrative privileges or write access to the registry. The operator grants it access to the filtered read view, scope-lock function and cluster-identity check. Keep its credentials outside the catalog snapshot and restrict CONNECT to its intended registry database. The catalog operator may read the fenced recovery cut through `storage_epoch_probe.offline_cut_v1`. It exposes one row per admitted main ref with tenant, database, environment, ref, epoch, revision, protected manifest digest, coherence and single-ref flags.
+
+## Offline adoption
+
+1. Prepare a write-disabled target. Identify its registered tenant and store, immutable environment UUID, new instance UUID, dedicated registry login and verified catalog endpoint. A copied database never supplies destination credentials.
+2. Supply a JSON request to `manage.py storage_epoch reserve --request reserve.json`. Its exact fields are `tenant_id`, `database_id`, `environment_id`, `operation_id`, `expected_epoch`, `store_id`, `instance_id`, `runtime_role`, `catalog_binding`, `cut_ref_name`, `cut_revision` and `cut_manifest`. UUIDs are lowercase and hyphenated. The first expected epoch is zero. A main genesis has revision zero and a null manifest. A positive revision requires the 64-character lowercase SHA-256 manifest digest. A reservation advances the floor and removes the previous active grant. Retrying the identical operation returns its original epoch.
+3. Drain and fence source writers and external effects, resolve outstanding publication outcomes, and preserve the operator's independent evidence. Recover and verify the target's full object/log closure, then configure its local authority at the newly reserved epoch. The first profile admits only a single main ref. Calls already issued to another service remain in that service's transaction domain.
+4. Run `manage.py storage_epoch activate --request activation.json --fence-evidence evidence-file`. Use a new operation UUID. Set `expected_epoch` to the reserved epoch, `reserve_id` to the reservation operation UUID and `fence_evidence` to the SHA-256 of the verified evidence file. Supply the same destination and cut. The command checks placement, evidence bytes and the recovered catalog's exact cut before publishing the grant. The operator is responsible for verifying that the evidence establishes the source fence. Route and admit serving separately.
+5. Resolve an ambiguous administrative reply with `manage.py storage_epoch resolve --request identity.json`. Supply the three scope fields and the original operation UUID. Resolution serializes with in-flight decisions and reports the stored digest and epoch. A historical accepted receipt can outlive its active grant.
+
+`catalog_binding` is SHA-256 over UTF-8 fields, each followed by NUL. In order, these fields are `theorem.storage-catalog.v1`, the lowercase ASCII TLS hostname, the decimal port, the configured database name, and the catalog PostgreSQL system identifier in decimal. Resolve names through operator-owned endpoints with verified TLS. A physical PostgreSQL clone may retain its system identifier. Assign each new target a fresh outside-backup instance identity and registry login and a distinct authenticated endpoint/database binding.
+
+## Runtime protocol
+
+A destination opens an independent READ COMMITTED registry transaction with its own login. Acquire `pg_advisory_xact_lock_shared(storage_epoch.scope_lock(tenant_id,database_id,environment_id))`, then read `storage_epoch.active_grant` in a subsequent statement. Require the exact scope, store, instance, endpoint binding, epoch and protected cut. The view filters on the connection's actual session user. Hold the registry transaction through the destination's local publication barrier. Reservation and activation acquire the corresponding exclusive lock. A missing grant, stale epoch, unreachable registry or unverifiable identity blocks a new write. A lost commit reply requires the original operation's reconciliation.
+
+Registry grant publication does not commit a catalog mutation or a route change. Restoring the registry itself is an authority recovery operation. Keep writers offline and re-establish a monotonic floor before admitting writes after registry loss or rewind.
+
+## Executed fixture
+
+`tests/test_storage_epoch.py` creates fresh, random databases on two loopback TLS PostgreSQL clusters. Set `EPOCH_TEST_REGISTRY_ADMIN`, `EPOCH_TEST_CATALOG_ADMIN`, `EPOCH_TEST_FIRST_RUNTIME` and `EPOCH_TEST_SECOND_RUNTIME` to their operator/runtime DSNs to run it. The test uses a synthetic catalog implementing the documented probe view, exercises the Django commands, observes an actual contended advisory lock, and checks rejection of the old destination after adoption.
