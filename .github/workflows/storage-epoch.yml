@@ -1,0 +1,30 @@
+name: Storage epoch registry
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/storage-epoch.yml"
+      - "scripts/test_storage_epoch.sh"
+      - "apps/tenancy/management/commands/storage_epoch.py"
+      - "apps/tenancy/storage_epoch.*"
+      - "tests/test_storage_epoch.py"
+permissions:
+  contents: read
+jobs:
+  independent-clusters:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the operator test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          python -m pip install 'Django>=5,<6' django-environ 'psycopg[binary]>=3.1' pytest pytest-django celery redis httpx
+      - name: Verify adoption with two separate PostgreSQL clusters
+        run: scripts/test_storage_epoch.sh
