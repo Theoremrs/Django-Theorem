@@ -17,6 +17,7 @@ import math
 import os
 from collections.abc import Mapping
 from datetime import timedelta
+from functools import partial
 from time import monotonic, sleep
 from typing import Any
 
@@ -601,18 +602,16 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
             _record_serverless_status(attempt, client)
         return _fail_job(job_id, error_msg, log_prefix="RunPod")
 
-    if attempt is not None:
-        _record_serverless_status(attempt, client, state=result)
-    return _complete_runpod(
-        job,
-        store,
-        output_artifact_key,
-        result,
-        is_scientific=is_scientific,
-        remote_id=submitted.job_id,
-        engine="runpod-serverless",
-        image_digest=image_digest,
+    complete = partial(
+        _complete_runpod, job, store, output_artifact_key, result,
+        is_scientific=is_scientific, remote_id=submitted.job_id,
+        engine="runpod-serverless", image_digest=image_digest,
     )
+    if attempt is not None:
+        if settings.ARTIFACT_IMMUTABLE_OFFLOAD_RESULTS and result["status"] == RunpodServerlessClient.SUCCESS:
+            complete(record_only=True)
+        _record_serverless_status(attempt, client, state=result)
+    return complete()
 
 
 @shared_task(name="apps.orchestration.tasks.sweep_scientific_serverless")
@@ -760,6 +759,14 @@ def _run_runpod_pod(job) -> dict[str, str]:
         _append_log(job, f"[RunPod] created Pod {pod_id}: {pod.status}")
         job.save(update_fields=["kwargs_json", "logs", "updated_at"])
         envelope = _await_pod_result(job, client, store, pod_id, result_key, seen, deadline=deadline)
+        complete = partial(
+            _complete_runpod, job, store, output_artifact_key,
+            {"status": RunpodServerlessClient.SUCCESS, "output": envelope},
+            is_scientific=True, remote_id=pod_id, engine="runpod-pod", image_digest=image_digest,
+        )
+        if settings.ARTIFACT_IMMUTABLE_OFFLOAD_RESULTS and not envelope.get("error"):
+            # The termination and cost owner can run after this worker disappears.
+            complete(record_only=True)
     except _PodJobCanceled:
         return {"status": "canceled"}
     except scientific.TransferLifetimeError as exc:
@@ -785,29 +792,19 @@ def _run_runpod_pod(job) -> dict[str, str]:
                 pod_attempts.mark_due(attempt)
                 if client is not None and attempt.provider_id:
                     pod_attempts.reconcile(attempt, client, observed=seen)
-    try:
-        store.delete_artifact(job.tenant_id, result_key)
-    except ArtifactStorageError as exc:
-        _append_log(job, f"[RunPod] the Pod's result report was not removed: {exc}")
     if envelope.get("error"):
         failure = _handler_failure(envelope["error"], envelope)
-        return _fail_job(
-            job_id,
-            str(envelope["error"]),
-            log_prefix="RunPod",
-            error_code=failure.code,
-            remote_logs=failure.logs,
+        outcome = _fail_job(
+            job_id, str(envelope["error"]), log_prefix="RunPod",
+            error_code=failure.code, remote_logs=failure.logs,
         )
-    return _complete_runpod(
-        job,
-        store,
-        output_artifact_key,
-        {"status": RunpodServerlessClient.SUCCESS, "output": envelope},
-        is_scientific=True,
-        remote_id=pod_id,
-        engine="runpod-pod",
-        image_digest=image_digest,
-    )
+    else:
+        outcome = complete()
+    try:
+        store.delete_artifact(job.tenant_id, result_key)
+    except ArtifactStorageError:
+        logger.warning("Could not remove the completed Pod report for job %s", job_id)
+    return outcome
 
 
 def _complete_runpod(
@@ -820,6 +817,7 @@ def _complete_runpod(
     remote_id: str,
     engine: str,
     image_digest: str,
+    record_only: bool = False,
 ) -> dict[str, str]:
     """Verify what the worker reported and record the job as succeeded."""
     from apps.orchestration.models import Job
@@ -904,6 +902,8 @@ def _complete_runpod(
                     current.output_publication = intent
                     current.output_publication_after = dj_timezone.now() + timedelta(minutes=1)
                     current.save(update_fields=["output_publication", "output_publication_after"])
+            if record_only:
+                return {"status": "pending", "runpod_job_id": remote_id}
         else:
             known = recorded(job)
             if known is not None:

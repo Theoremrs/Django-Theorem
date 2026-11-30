@@ -47,7 +47,9 @@ through short-lived staging URLs. Django verifies the bounded bytes, publishes
 the retained generation, and records its version on the Job. An unavailable
 publication acknowledgement leaves a running Job with a saved result for the
 Celery beat publication sweep. This sweep reads object storage and the Job and
-requires no paid worker submission.
+requires no paid worker submission. Scientific jobs record the completed worker
+report before terminating a Pod or settling a Serverless attempt. A settlement
+interruption can therefore be recovered independently of output publication.
 
 Disabling the switch leaves pending publications and versioned downloads active.
 Keep the reader credentials and version retention in place. Jobs accepted before
