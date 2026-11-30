@@ -544,3 +544,5 @@ contract before Rust read-model clients break.
 
 Implements the Django half of
 `SPEC-THEOREM-CONTROL-PLANE-1.0` (Theorem `docs/plans/control-plane/`).
+
+Operators adopting a recovered storage catalog can use the [independent storage epoch registry](docs/storage-epoch.md).
