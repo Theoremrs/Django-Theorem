@@ -16,6 +16,7 @@ import logging
 import math
 import os
 from collections.abc import Mapping
+from datetime import timedelta
 from time import monotonic, sleep
 from typing import Any
 
@@ -30,6 +31,7 @@ from apps.orchestration.artifacts import (
     GZIP_CONTENT_TYPE,
     ArtifactConfigurationError,
     ArtifactNotFoundError,
+    ArtifactPublicationUnavailable,
     ArtifactStore,
     ArtifactStorageError,
     ArtifactValidationError,
@@ -100,6 +102,9 @@ def dispatch_offload(self, job_id: str) -> dict:
     except Job.DoesNotExist:
         logger.error("dispatch_offload: job %s missing", job_id)
         return {"error": "missing"}
+
+    if job.output_publication_after or job.output_artifact_version_id:
+        return {"status": job.status}
 
     if job.dispatch_after is not None:
         return {"status": job.status}
@@ -448,6 +453,8 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
     from apps.orchestration.models import Job
 
     job = Job.objects.get(id=job_id)
+    if job.output_publication_after or job.output_artifact_version_id:
+        return {"status": job.status}
     if job.status == Job.Status.CANCELED:
         return {"status": "canceled"}
     remote_job_id: str | None = None
@@ -818,66 +825,148 @@ def _complete_runpod(
     from apps.orchestration.models import Job
 
     job_id = str(job.id)
+    publication = {"status": "succeeded", "runpod_job_id": remote_id}
+    payload_digest = ""
+    expected_size = rows = None
+    schema_json = ""
+
+    intent = None
+
+    def recorded(current):
+        if current.status == Job.Status.CANCELED:
+            return {"status": "canceled"}
+        if current.output_artifact_version_id:
+            if (
+                payload_digest == current.output_payload_digest
+                and (expected_size is None or expected_size == current.output_artifact_byte_length)
+                and (rows is None or rows == current.output_rows)
+                and (not schema_json or schema_json == current.output_schema_json)
+            ):
+                return {**publication, "output_payload_digest": current.output_payload_digest}
+            return {"status": "conflict", "error": "job already published a different result"}
+        if current.output_publication and current.output_publication != intent:
+            return {"status": "conflict", "error": "job already has a pending result"}
+        if current.status == Job.Status.FAILED:
+            return {"status": "failed", "error": current.error}
+        return None
+
+    def fail(message, *, error_code="", remote_logs=""):
+        with transaction.atomic():
+            current = Job.objects.select_for_update().get(pk=job.pk)
+            known = recorded(current)
+            if known is not None:
+                return known
+            if current.output_publication_after:
+                Job.objects.filter(pk=job.pk).update(output_publication=None, output_publication_after=None)
+            return _fail_job(
+                job_id, message, log_prefix="RunPod", error_code=error_code, remote_logs=remote_logs,
+            )
+
     if result["status"] != RunpodServerlessClient.SUCCESS:
         message = str(result.get("error") or f"RunPod job finished as {result['status']}")
-        # A handler's returned error fails the RunPod job; its other fields stay in output.
         failure = _handler_failure(message, result.get("output"))
-        return _fail_job(
-            job_id,
-            message,
-            log_prefix="RunPod",
-            error_code=failure.code,
-            remote_logs=failure.logs,
-        )
+        return fail(message, error_code=failure.code, remote_logs=failure.logs)
     try:
         handler_output = _runpod_handler_output(result)
         if is_scientific:
-            payload_digest, _size = scientific.output_descriptor(handler_output)
-            verified_output = store.read_content(
-                job.tenant_id,
-                output_artifact_key,
-                expected_digest=payload_digest,
-                media_type=GZIP_CONTENT_TYPE,
-            )
+            payload_digest, expected_size = scientific.output_descriptor(handler_output)
         else:
             schema_json, rows, payload_digest = _output_descriptor(handler_output)
-            verified_output = store.read_arrow(
-                job.tenant_id,
-                output_artifact_key,
-                expected_digest=payload_digest,
-                expected_schema_json=schema_json,
-                expected_rows=rows,
+        job.refresh_from_db()
+        pin_version = settings.ARTIFACT_IMMUTABLE_OFFLOAD_RESULTS or job.output_publication is not None
+        if pin_version:
+            descriptor = (
+                {"payload_digest": payload_digest, "bytes": expected_size}
+                if is_scientific
+                else {"payload_digest": payload_digest, "rows": rows, "schema_json": schema_json}
             )
+            envelope = {"output": descriptor}
+            if is_scientific:
+                report = result["output"]
+                if isinstance(report.get("worker"), Mapping):
+                    envelope["worker"] = dict(report["worker"])
+                if isinstance(report.get("logs"), str):
+                    envelope["logs"] = report["logs"][-2_000:]
+            intent = {
+                "output_artifact_key": output_artifact_key,
+                "result": {"status": RunpodServerlessClient.SUCCESS, "output": envelope},
+                "is_scientific": is_scientific, "remote_id": remote_id,
+                "engine": engine, "image_digest": image_digest,
+            }
+            if len(json.dumps(intent).encode()) > 65536:
+                raise ArtifactValidationError("offload result descriptor exceeds 64 KiB")
+            with transaction.atomic():
+                current = Job.objects.select_for_update().get(pk=job.pk)
+                known = recorded(current)
+                if known is not None:
+                    return known
+                if current.output_publication is None:
+                    current.output_publication = intent
+                    current.output_publication_after = dj_timezone.now() + timedelta(minutes=1)
+                    current.save(update_fields=["output_publication", "output_publication_after"])
+        else:
+            known = recorded(job)
+            if known is not None:
+                return known
+        if is_scientific:
+            if pin_version:
+                verified_output = store.seal_offload_content_result(
+                    job.tenant_id, job.id, output_artifact_key,
+                    expected_digest=payload_digest, expected_size=expected_size,
+                )
+            else:
+                verified_output = store.read_content(
+                    job.tenant_id, output_artifact_key,
+                    expected_digest=payload_digest, media_type=GZIP_CONTENT_TYPE,
+                )
+        else:
+            claims = dict(expected_digest=payload_digest, expected_schema_json=schema_json, expected_rows=rows)
+            if pin_version:
+                verified_output = store.seal_offload_arrow_result(job.tenant_id, job.id, output_artifact_key, **claims)
+            else:
+                verified_output = store.read_arrow(job.tenant_id, output_artifact_key, **claims)
     except RunpodHandlerError as exc:
-        return _fail_job(
-            job_id, str(exc), log_prefix="RunPod", error_code=exc.code, remote_logs=exc.logs
-        )
-    except (ArtifactStorageError, ArtifactValidationError, ValueError) as exc:
-        return _fail_job(job_id, str(exc), log_prefix="RunPod")
+        return fail(str(exc), error_code=exc.code, remote_logs=exc.logs)
+    except ArtifactPublicationUnavailable:
+        # The provider operation already exists. Reconciliation uses its original
+        # job and deterministic result address instead of issuing a new launch.
+        return {"status": "pending", "runpod_job_id": remote_id}
+    except (ArtifactConfigurationError, ArtifactStorageError, ArtifactValidationError, ValueError) as exc:
+        return fail(str(exc))
 
-    job.refresh_from_db()
-    if job.status == Job.Status.CANCELED:
-        return {"status": "canceled"}
-    job.output_artifact_key = verified_output.artifact_key
-    job.output_payload_digest = verified_output.payload_digest
-    if is_scientific:
-        envelope = result["output"]
-        metadata = dict(job.kwargs_json)
-        if isinstance(envelope.get("worker"), Mapping):
-            metadata["worker"] = dict(envelope["worker"])
-        job.kwargs_json = metadata
-        if isinstance(envelope.get("logs"), str) and envelope["logs"]:
-            _append_log(job, f"[RunPod remote] {envelope['logs'][-2_000:]}")
-    else:
-        job.output_schema_json = verified_output.schema_json
-        job.output_rows = verified_output.rows
-    job.status = Job.Status.SUCCEEDED
-    job.ended_at = dj_timezone.now()
-    _append_log(job, f"[RunPod] completed {remote_id}")
-    job.save(update_fields=[
-        "output_artifact_key", "output_payload_digest", "output_schema_json", "output_rows",
-        "kwargs_json", "status", "ended_at", "logs", "updated_at",
-    ])
+    with transaction.atomic():
+        job = Job.objects.select_for_update().get(pk=job.pk)
+        known = recorded(job)
+        if known is not None:
+            return known
+        job.output_artifact_key = verified_output.artifact_key
+        job.output_artifact_version_id = verified_output.version_id if pin_version else ""
+        job.output_publication = None
+        job.output_publication_after = None
+        if job.output_artifact_version_id:
+            job.output_artifact_byte_length = verified_output.byte_length
+            job.output_artifact_media_type = verified_output.media_type
+        job.output_payload_digest = verified_output.payload_digest
+        if is_scientific:
+            envelope = result["output"]
+            metadata = dict(job.kwargs_json)
+            if isinstance(envelope.get("worker"), Mapping):
+                metadata["worker"] = dict(envelope["worker"])
+            job.kwargs_json = metadata
+            if isinstance(envelope.get("logs"), str) and envelope["logs"]:
+                _append_log(job, f"[RunPod remote] {envelope['logs'][-2_000:]}")
+        else:
+            job.output_schema_json = verified_output.schema_json
+            job.output_rows = verified_output.rows
+        job.status = Job.Status.SUCCEEDED
+        job.ended_at = dj_timezone.now()
+        _append_log(job, f"[RunPod] completed {remote_id}")
+        job.save(update_fields=[
+            "output_artifact_key", "output_payload_digest", "output_schema_json", "output_rows",
+            "output_artifact_version_id", "output_artifact_byte_length", "output_artifact_media_type",
+            "output_publication", "output_publication_after",
+            "kwargs_json", "status", "ended_at", "logs", "updated_at",
+        ])
     _post_provenance(
         job,
         engine=engine,
@@ -889,6 +978,27 @@ def _complete_runpod(
         "output_payload_digest": payload_digest,
         "runpod_job_id": remote_id,
     }
+
+
+@shared_task(name="apps.orchestration.tasks.sweep_offload_publications")
+def sweep_offload_publications() -> int:
+    """Finish a recorded result after worker or object-store interruption."""
+    from apps.orchestration.models import Job
+
+    now = dj_timezone.now()
+    due = Job.objects.filter(status=Job.Status.RUNNING, output_publication_after__lte=now)
+    jobs = list(due.order_by("output_publication_after", "id")[:DISPATCH_BATCH_SIZE])
+    if not jobs:
+        return 0
+    store = ArtifactStore.from_settings()
+    completed = 0
+    for job in jobs:
+        if due.filter(pk=job.pk, output_publication_after=job.output_publication_after).update(
+            output_publication_after=now + timedelta(minutes=1),
+        ):
+            response = _complete_runpod(job, store, **job.output_publication)
+            completed += response["status"] == Job.Status.SUCCEEDED
+    return completed
 
 
 def _run_r_offload(job_id: str) -> dict[str, str]:
@@ -1005,9 +1115,16 @@ def cancel_job_task(job_id: str) -> dict:
     from apps.orchestration.models import Job, ScientificAttempt
     from celery import current_app
 
-    job = Job.objects.filter(id=job_id).first()
-    if job is None:
-        return {"error": "missing"}
+    with transaction.atomic():
+        job = Job.objects.select_for_update().filter(id=job_id).first()
+        if job is None:
+            return {"error": "missing"}
+        if job.status in (Job.Status.SUCCEEDED, Job.Status.FAILED):
+            return {"status": job.status}
+        job.status = Job.Status.CANCELED
+        job.output_publication = None
+        job.output_publication_after = None
+        job.save(update_fields=["status", "output_publication", "output_publication_after", "updated_at"])
     if job.celery_task_id:
         current_app.control.revoke(job.celery_task_id, terminate=False)
     runpod_metadata = job.kwargs_json.get("runpod") or {}

@@ -189,6 +189,9 @@ ARTIFACT_S3_SECRET_ACCESS_KEY = env("ARTIFACT_S3_SECRET_ACCESS_KEY", default="")
 ARTIFACT_S3_REGION = env("ARTIFACT_S3_REGION", default="")
 ARTIFACT_S3_BUCKET = env("ARTIFACT_S3_BUCKET", default="")
 ARTIFACT_PRESIGN_SECONDS = env.int("ARTIFACT_PRESIGN_SECONDS", default=900)
+ARTIFACT_IMMUTABLE_OFFLOAD_RESULTS = env.bool("ARTIFACT_IMMUTABLE_OFFLOAD_RESULTS", default=False)
+ARTIFACT_DOWNLOAD_S3_ACCESS_KEY_ID = env("ARTIFACT_DOWNLOAD_S3_ACCESS_KEY_ID", default="")
+ARTIFACT_DOWNLOAD_S3_SECRET_ACCESS_KEY = env("ARTIFACT_DOWNLOAD_S3_SECRET_ACCESS_KEY", default="")
 ARTIFACT_MAX_BYTES = env.int("ARTIFACT_MAX_BYTES", default=64 * 1024 * 1024)
 EXTRACTION_MAX_INPUT_BYTES = env.int(
     "EXTRACTION_MAX_INPUT_BYTES", default=ARTIFACT_MAX_BYTES // 4
@@ -311,6 +314,10 @@ COMPETENCE_SWEEP_INTERVAL_SECONDS = env.int(
 CELERY_BEAT_SCHEDULE = {
     "offload-dispatch": {
         "task": "apps.orchestration.tasks.sweep_offload_dispatch",
+        "schedule": 30.0,
+    },
+    "offload-publication-recovery": {
+        "task": "apps.orchestration.tasks.sweep_offload_publications",
         "schedule": 30.0,
     },
     "scientific-pod-recovery": {

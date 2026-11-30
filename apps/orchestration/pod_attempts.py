@@ -107,7 +107,9 @@ def reconcile(
         elif not original_worker:
             # An orphan's actual billable lifetime may differ from elapsed
             # time. Keep its reservation for later provider billing evidence.
-            Job.objects.filter(pk=attempt.job_id, status=Job.Status.RUNNING).update(
+            Job.objects.filter(
+                pk=attempt.job_id, status=Job.Status.RUNNING, output_publication_after__isnull=True,
+            ).update(
                 status=Job.Status.FAILED,
                 error="The job result was not recorded before Pod recovery",
                 error_code="worker_outcome_unknown",

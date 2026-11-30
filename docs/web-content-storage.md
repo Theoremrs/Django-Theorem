@@ -29,3 +29,28 @@ The Rust ignored test `web_object::tests::live_s3_web_object_reopen_digest_and_r
 uses the shared `ARTIFACT_S3_*` settings plus an explicit `THEOREM_WEB_OBJECT_TEST_TENANT`
 to validate an isolated test bucket. It writes immutable content and leaves it
 for retention policy; do not point it at a tenant without that authorization.
+
+## Versioned offload results
+
+Django can publish verified Arrow and scientific RunPod results to a versioned
+bucket. Apply the orchestration schema migration through your normal rollout,
+enable versioning and retain versions for the full lifetime of accepted jobs.
+Exclude `tenants/*/sealed/offload/*` from lifecycle rules that expire retained
+versions. Configure the existing artifact writer to read staging objects and to
+conditionally create, read, and retrieve versions under the sealed prefix.
+
+Set `ARTIFACT_DOWNLOAD_S3_ACCESS_KEY_ID` and
+`ARTIFACT_DOWNLOAD_S3_SECRET_ACCESS_KEY` to a distinct reader with only
+`s3:GetObjectVersion` on that bucket's `tenants/*/sealed/offload/*` objects.
+Then set `ARTIFACT_IMMUTABLE_OFFLOAD_RESULTS=True`. Workers continue to upload
+through short-lived staging URLs. Django verifies the bounded bytes, publishes
+the retained generation, and records its version on the Job. An unavailable
+publication acknowledgement leaves a running Job with a saved result for the
+Celery beat publication sweep. This sweep reads object storage and the Job and
+requires no paid worker submission.
+
+Disabling the switch leaves pending publications and versioned downloads active.
+Keep the reader credentials and version retention in place. Jobs accepted before
+enablement continue to use the original key-based downloads. Provider
+qualification must cover version-specific reads, conditional creation, lifecycle
+retention, and the restricted reader on the selected bucket.
