@@ -371,8 +371,13 @@ def get_offload_job(request, job_id: UUID):
         if job.output_artifact_key:
             try:
                 store = _artifact_store_or_503()
-                download_url = store.presign_get(principal.tenant.id, job.output_artifact_key)
-            except ArtifactStorageError as exc:
+                if job.output_artifact_version_id:
+                    download_url = store.presign_get(
+                        principal.tenant.id, job.output_artifact_key, version_id=job.output_artifact_version_id,
+                    )
+                else:
+                    download_url = store.presign_get(principal.tenant.id, job.output_artifact_key)
+            except (ArtifactConfigurationError, ArtifactStorageError) as exc:
                 raise HttpError(503, "artifact storage unavailable") from exc
         output = ArrowBatchDescriptor(
             arrow_schema_json=job.output_schema_json,
@@ -405,9 +410,11 @@ def get_offload_job(request, job_id: UUID):
 def cancel_offload_job(request, job_id: UUID):
     principal = require_machine_key(request, scope=OFFLOAD_CANCEL_SCOPE)
     job = get_object_or_404(Job, id=job_id, tenant_id=principal.tenant.id)
-    if job.status in (Job.Status.SUCCEEDED, Job.Status.FAILED, Job.Status.CANCELED):
+    claimed = Job.objects.filter(pk=job.pk, status__in=ACTIVE_JOB_STATUSES).update(
+        status=Job.Status.CANCELED, output_publication=None, output_publication_after=None, updated_at=Now(),
+    )
+    if not claimed:
+        job.refresh_from_db(fields=["status"])
         return {"job_id": str(job.id), "status": job.status, "canceled": False}
     cancel_job_task.delay(str(job.id))
-    job.status = Job.Status.CANCELED
-    job.save(update_fields=["status", "updated_at"])
-    return {"job_id": str(job.id), "status": job.status, "canceled": True}
+    return {"job_id": str(job.id), "status": Job.Status.CANCELED, "canceled": True}

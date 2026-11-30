@@ -1,0 +1,61 @@
+name: Offload object versions
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/offload-object-versions.yml'
+      - 'scripts/ci/test-offload-minio.sh'
+      - 'apps/orchestration/**'
+      - 'tests/test_offload_minio.py'
+      - 'tests/test_scientific_offload.py'
+      - 'theorem_control/settings.py'
+      - 'pyproject.toml'
+      - 'requirements.txt'
+
+permissions:
+  contents: read
+
+jobs:
+  minio-postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+        env:
+          POSTGRES_USER: offload_fixture
+          POSTGRES_PASSWORD: offload_fixture
+          POSTGRES_DB: offload_fixture
+        options: >-
+          --health-cmd "pg_isready -U offload_fixture -d offload_fixture"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+        ports:
+          - 5432/tcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install dependencies for the Django offload tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgraphviz-dev pkg-config
+          python -m pip install \
+            'Django==5.2.19' 'django-ninja==1.8.0' 'django-environ==0.14.0' \
+            'celery==5.7.0' 'argon2-cffi==25.1.0' 'psycopg[binary]==3.3.9' \
+            'redis==8.2.0' 'httpx==0.29.0' 'sprites-py==0.7.2' 'workos==10.9.0' \
+            'boto3==1.44.14' 'pyarrow==26.0.1' 'pytest==9.2.0' 'pytest-django==4.14.0' \
+            'numpy==2.5.5' 'networkx==3.6.1' 'pygraphviz==2.0.1' 'diagrams==0.25.1'
+      - name: Verify pinned downloads through Django, MinIO and PostgreSQL
+        env:
+          DATABASE_URL: postgresql://offload_fixture:offload_fixture@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/offload_fixture
+        run: bash scripts/ci/test-offload-minio.sh
+
+      - name: Recover a scientific report interrupted during provider settlement
+        env:
+          DATABASE_URL: postgresql://offload_fixture:offload_fixture@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/offload_fixture
+        run: python -m pytest -q tests/test_scientific_offload.py -k completed_worker_report_survives_interruption_in_provider_settlement

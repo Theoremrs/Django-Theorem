@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import Any, TypeVar
 from uuid import UUID, uuid4
 
 import boto3
@@ -32,6 +33,10 @@ class ArtifactStorageError(RuntimeError):
     """The object store could not complete an otherwise valid artifact operation."""
 
 
+class ArtifactPublicationUnavailable(ArtifactStorageError):
+    """The object store could not resolve an attempted immutable publication."""
+
+
 class ArtifactNotFoundError(ArtifactStorageError):
     """The admitted artifact key does not exist in object storage."""
 
@@ -42,6 +47,9 @@ class StoredArrowArtifact:
     payload_digest: str
     schema_json: str
     rows: int
+    version_id: str = ""
+    byte_length: int = 0
+    media_type: str = ARROW_IPC_CONTENT_TYPE
 
 
 @dataclass(frozen=True)
@@ -50,6 +58,10 @@ class StoredContentArtifact:
     payload_digest: str
     media_type: str
     byte_length: int
+    version_id: str = ""
+
+
+OffloadArtifact = TypeVar("OffloadArtifact", StoredArrowArtifact, StoredContentArtifact)
 
 
 @dataclass(frozen=True)
@@ -131,6 +143,7 @@ class ArtifactStore:
         presign_seconds: int,
         max_bytes: int,
         client: Any | None = None,
+        download_client: Any | None = None,
     ) -> None:
         values = {
             "ARTIFACT_S3_ENDPOINT_URL": endpoint_url,
@@ -147,6 +160,7 @@ class ArtifactStore:
                 "artifact expiry and maximum bytes must be positive"
             )
 
+        self.download_client = download_client
         self.bucket = bucket
         self.presign_seconds = presign_seconds
         self.max_bytes = max_bytes
@@ -163,7 +177,20 @@ class ArtifactStore:
 
     @classmethod
     def from_settings(cls) -> "ArtifactStore":
+        download_client = None
+        if (
+            settings.ARTIFACT_DOWNLOAD_S3_ACCESS_KEY_ID
+            and settings.ARTIFACT_DOWNLOAD_S3_SECRET_ACCESS_KEY
+        ):
+            download_client = boto3.client(
+                "s3", endpoint_url=settings.ARTIFACT_S3_ENDPOINT_URL,
+                region_name=settings.ARTIFACT_S3_REGION,
+                aws_access_key_id=settings.ARTIFACT_DOWNLOAD_S3_ACCESS_KEY_ID,
+                aws_secret_access_key=settings.ARTIFACT_DOWNLOAD_S3_SECRET_ACCESS_KEY,
+                config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+            )
         return cls(
+            download_client=download_client,
             endpoint_url=settings.ARTIFACT_S3_ENDPOINT_URL,
             access_key_id=settings.ARTIFACT_S3_ACCESS_KEY_ID,
             secret_access_key=settings.ARTIFACT_S3_SECRET_ACCESS_KEY,
@@ -503,15 +530,19 @@ class ArtifactStore:
             lambda: self.client.delete_object(Bucket=self.bucket, Key=key),
         )
 
-    def presign_get(self, tenant_id: UUID, artifact_key: str) -> str:
+    def presign_get(self, tenant_id: UUID, artifact_key: str, *, version_id: str = "") -> str:
         key = self.validate_key(tenant_id, artifact_key)
+        params = {"Bucket": self.bucket, "Key": key}
+        signer = self.client
+        if version_id:
+            if self.download_client is None:
+                raise ArtifactConfigurationError("versioned artifact download signer is unavailable")
+            signer = self.download_client
+            params["VersionId"] = version_id
         return self._storage_call(
             "presign GET",
-            lambda: self.client.generate_presigned_url(
-                "get_object",
-                Params={"Bucket": self.bucket, "Key": key},
-                ExpiresIn=self.presign_seconds,
-                HttpMethod="GET",
+            lambda: signer.generate_presigned_url(
+                "get_object", Params=params, ExpiresIn=self.presign_seconds, HttpMethod="GET",
             ),
         )
 
@@ -530,6 +561,8 @@ class ArtifactStore:
         content_type: str,
     ) -> str:
         key = self.validate_key(tenant_id, artifact_key)
+        if key.startswith(self.tenant_prefix(tenant_id) + "sealed/"):
+            raise ArtifactValidationError("sealed artifacts do not accept upload grants")
         if content_type not in {
             ARROW_IPC_CONTENT_TYPE,
             GZIP_CONTENT_TYPE,
@@ -554,20 +587,28 @@ class ArtifactStore:
         )
 
     def get_bytes(self, tenant_id: UUID, artifact_key: str) -> bytes:
-        key = self.validate_key(tenant_id, artifact_key)
+        payload, _, _ = self._read_object(tenant_id, artifact_key)
+        return payload
 
-        def read() -> bytes:
-            response = self.client.get_object(Bucket=self.bucket, Key=key)
-            content_length = int(response.get("ContentLength", 0))
-            if content_length > self.max_bytes:
-                raise ArtifactValidationError("artifact exceeds ARTIFACT_MAX_BYTES")
-            payload = response["Body"].read(self.max_bytes + 1)
-            if len(payload) > self.max_bytes:
-                raise ArtifactValidationError("artifact exceeds ARTIFACT_MAX_BYTES")
-            return payload
-
+    def _read_object(self, tenant_id: UUID, artifact_key: str, version_id: str = "") -> tuple[bytes, str, str]:
+        params = {"Bucket": self.bucket, "Key": self.validate_key(tenant_id, artifact_key)}
+        if version_id:
+            params["VersionId"] = version_id
         try:
-            return read()
+            response = self.client.get_object(**params)
+            body = response["Body"]
+            try:
+                length = response.get("ContentLength")
+                if length is not None and int(length) > self.max_bytes:
+                    raise ArtifactValidationError("artifact exceeds ARTIFACT_MAX_BYTES")
+                payload = body.read(self.max_bytes + 1)
+                if len(payload) > self.max_bytes:
+                    raise ArtifactValidationError("artifact exceeds ARTIFACT_MAX_BYTES")
+                if length is not None and len(payload) != int(length):
+                    raise ArtifactValidationError("artifact length differs from object metadata")
+                return payload, response.get("ContentType", ""), response.get("VersionId", "")
+            finally:
+                body.close()
         except ClientError as exc:
             error = exc.response.get("Error", {})
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
@@ -609,6 +650,15 @@ class ArtifactStore:
         expected_rows: int | None = None,
     ) -> StoredArrowArtifact:
         payload = self.get_bytes(tenant_id, artifact_key)
+        return self._describe_arrow(
+            artifact_key, payload, expected_digest, expected_schema_json, expected_rows
+        )
+
+    @staticmethod
+    def _describe_arrow(
+        artifact_key: str, payload: bytes, expected_digest: str,
+        expected_schema_json: str, expected_rows: int | None,
+    ) -> StoredArrowArtifact:
         actual_digest = sha256_digest(payload)
         if expected_digest and actual_digest != expected_digest:
             raise ArtifactValidationError(
@@ -630,6 +680,79 @@ class ArtifactStore:
             schema_json=schema_json,
             rows=table.num_rows,
         )
+
+    def seal_offload_arrow_result(
+        self, tenant_id: UUID, job_id: UUID, staging: str, *, expected_digest: str,
+        expected_schema_json: str, expected_rows: int | None,
+    ) -> StoredArrowArtifact:
+        def describe(payload: bytes, key: str) -> StoredArrowArtifact:
+            return self._describe_arrow(key, payload, expected_digest, expected_schema_json, expected_rows)
+
+        return self._seal_offload_result(
+            tenant_id, job_id, staging, expected_digest, ARROW_IPC_CONTENT_TYPE, describe
+        )
+
+    def seal_offload_content_result(
+        self, tenant_id: UUID, job_id: UUID, staging: str, *, expected_digest: str, expected_size: int,
+    ) -> StoredContentArtifact:
+        def describe(payload: bytes, key: str) -> StoredContentArtifact:
+            if len(payload) != expected_size:
+                raise ArtifactValidationError("artifact length differs from the worker descriptor")
+            return StoredContentArtifact(key, expected_digest, GZIP_CONTENT_TYPE, len(payload))
+
+        return self._seal_offload_result(tenant_id, job_id, staging, expected_digest, GZIP_CONTENT_TYPE, describe)
+
+    def _seal_offload_result(
+        self, tenant_id: UUID, job_id: UUID, staging: str, digest: str, media_type: str,
+        describe: Callable[[bytes, str], OffloadArtifact],
+    ) -> OffloadArtifact:
+        if self.download_client is None:
+            raise ArtifactConfigurationError("immutable offload results require a versioned download signer")
+        if not is_sha256_digest(digest):
+            raise ArtifactValidationError("invalid immutable artifact digest")
+        key = f"{self.tenant_prefix(tenant_id)}sealed/offload/{job_id}/{digest.removeprefix(SHA256_PREFIX)}"
+
+        def verified(version_id: str = "") -> OffloadArtifact:
+            payload, actual_media, observed_version = self._read_object(tenant_id, key, version_id)
+            if (not isinstance(observed_version, str) or not 0 < len(observed_version) <= 1024
+                    or observed_version == "null" or (version_id and observed_version != version_id)):
+                raise ArtifactValidationError("immutable results require a retained object version")
+            if actual_media != media_type or sha256_digest(payload) != digest:
+                raise ArtifactValidationError("sealed artifact differs from the expected bytes or media type")
+            return replace(describe(payload, key), version_id=observed_version, byte_length=len(payload))
+
+        try:
+            return verified()
+        except ArtifactNotFoundError:
+            pass
+        except ArtifactStorageError as exc:
+            raise ArtifactPublicationUnavailable("could not observe sealed result") from exc
+        try:
+            payload, actual_media, _ = self._read_object(tenant_id, staging)
+        except ArtifactNotFoundError:
+            raise
+        except ArtifactStorageError as exc:
+            raise ArtifactPublicationUnavailable("could not observe the staged result") from exc
+        if actual_media != media_type or sha256_digest(payload) != digest:
+            raise ArtifactValidationError("staged artifact differs from the expected bytes or media type")
+        describe(payload, key)
+        try:
+            created = self.client.put_object(
+                Bucket=self.bucket, Key=key, Body=payload, ContentType=media_type, IfNoneMatch="*",
+            )
+        except ClientError as exc:
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            if 400 <= status < 500 and status not in {408, 409, 412, 429}:
+                raise ArtifactStorageError("object store declined immutable publication") from exc
+            created = {}
+        except BotoCoreError:
+            # A transport failure can follow an acknowledged create at the store.
+            created = {}
+        del payload
+        try:
+            return verified(created.get("VersionId", ""))
+        except ArtifactStorageError as exc:
+            raise ArtifactPublicationUnavailable("immutable publication awaits reconciliation") from exc
 
     def read_table(
         self,
