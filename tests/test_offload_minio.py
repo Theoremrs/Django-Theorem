@@ -297,3 +297,63 @@ def test_unversioned_result_cannot_be_accepted(minio_store):
     job.refresh_from_db()
     assert not job.output_artifact_key
     assert not job.output_artifact_version_id
+
+
+@pytest.mark.django_db(transaction=True)
+def test_cancel_during_object_publication_wins_the_job_decision(minio_store, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from django.db import connection, connections
+
+    if connection.vendor != "postgresql":
+        pytest.skip("requires two independent PostgreSQL Job transactions")
+
+    job = _job()
+    store = minio_store
+    staging = store.output_key(job.tenant_id, job.operation_id)
+    payload, descriptor = _output(1)
+    store.client.put_object(Bucket=store.bucket, Key=staging, Body=payload, ContentType=ARROW_IPC_CONTENT_TYPE)
+    reached_storage = Event()
+    release_storage = Event()
+    original_put = store.client.put_object
+
+    def hold_sealed_create(**params):
+        reached_storage.set()
+        assert release_storage.wait(15)
+        return original_put(**params)
+
+    monkeypatch.setattr(store.client, "put_object", hold_sealed_create)
+    cleanup = []
+    monkeypatch.setattr(tasks.cancel_job_task, "delay", lambda job_id: cleanup.append(job_id))
+    provenance = []
+    monkeypatch.setattr(tasks, "_post_provenance", lambda record, **kwargs: provenance.append(record.pk))
+
+    def publish():
+        try:
+            return _complete(Job.objects.get(pk=job.pk), store, staging, descriptor)
+        finally:
+            connections.close_all()
+
+    key = mint_api_key(job.tenant, scopes=["offload:cancel"])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        completion = pool.submit(publish)
+        try:
+            assert reached_storage.wait(15)
+            job.refresh_from_db()
+            assert job.output_publication_after is not None
+            cancellation = Client().post(
+                f"/internal/offload/{job.id}/cancel", HTTP_AUTHORIZATION=f"Bearer {key.plaintext}"
+            )
+            assert cancellation.status_code == 200
+            assert cancellation.json()["canceled"]
+        finally:
+            release_storage.set()
+        assert completion.result(timeout=15)["status"] == Job.Status.CANCELED
+
+    job.refresh_from_db()
+    assert cleanup == [str(job.id)] and not provenance
+    assert job.status == Job.Status.CANCELED
+    assert job.output_publication is None and job.output_publication_after is None
+    assert not job.output_artifact_key and not job.output_artifact_version_id
+    assert tasks.sweep_offload_publications() == 0
