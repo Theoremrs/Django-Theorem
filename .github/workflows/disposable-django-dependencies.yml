@@ -1,0 +1,62 @@
+name: Disposable full Django dependency qualification
+on:
+  push:
+    branches: [codex/qualify-declared-django-dependencies]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      PIP_NO_CACHE_DIR: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fbfd8a452e70874054c282fa3b9c99fcb4bd0161
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 32caf95171aab75ddd42a21020e9d406035b9f5f
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install the shared application requirements
+        run: |
+          cmp baseline/requirements.txt candidate/requirements.txt
+          cmp baseline/pyproject.toml candidate/pyproject.toml
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends graphviz libgraphviz-dev pkg-config libgl1 libreoffice-writer
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install --no-binary=pygraphviz -r candidate/requirements.txt
+          python -m pip check
+      - name: Exercise the baseline and candidate non-live suites
+        shell: bash
+        run: |
+          set -uo pipefail
+          statuses=()
+          for tree in baseline candidate; do
+            echo "::group::$tree"
+            git -C "$tree" rev-parse HEAD
+            if (cd "$tree" && python -m pytest --tb=short -q -m 'not live') > "$RUNNER_TEMP/$tree.log" 2>&1; then
+              statuses+=(0)
+            else
+              statuses+=("$?")
+            fi
+            tail -n 25 "$RUNNER_TEMP/$tree.log"
+            echo "::endgroup::"
+          done
+          python - "$RUNNER_TEMP/baseline.log" "$RUNNER_TEMP/candidate.log" <<'PY'
+          import re, sys
+          from pathlib import Path
+          def failures(path):
+              return set(re.findall(r'^FAILED ([^\s]+)', Path(path).read_text(), re.M))
+          old, new = map(failures, sys.argv[1:])
+          print("Baseline failing IDs:", sorted(old))
+          print("Candidate-only failing IDs:", sorted(new - old))
+          PY
+          test "${statuses[0]}" = 0 && test "${statuses[1]}" = 0
