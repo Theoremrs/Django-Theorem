@@ -210,6 +210,9 @@ def _validate_scientific_invoke(tenant_id: UUID, body: InvokeRequest) -> scienti
     if settings.OFFLOAD_EXECUTION_MODE == "runpod":
         store = _artifact_store_or_503()
         try:
+            scientific.require_transfer_lifetime(
+                store, params.resources.timeout_seconds, scientific.placement(params.resources),
+            )
             store.read_content(
                 tenant_id,
                 body.input.artifact_key,
@@ -327,6 +330,7 @@ def invoke_offload(request, body: InvokeRequest):
                 raise HttpError(503, str(exc)) from exc
             except scientific.BudgetExceeded as exc:
                 raise HttpError(402, str(exc)) from exc
+            values["scientific_placement"] = scientific.placement(scientific_params.resources)
         job = Job.objects.create(
             tenant_id=tenant_id,
             operation=body.operation,

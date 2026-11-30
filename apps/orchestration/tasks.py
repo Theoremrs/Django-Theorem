@@ -458,6 +458,8 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
         if job.tenant_id is None:
             raise ArtifactValidationError("RunPod jobs require an admitted tenant")
         store = ArtifactStore.from_settings()
+        if is_scientific:
+            scientific.require_transfer_lifetime(store, scientific.timeout_seconds(job), "serverless")
         output_artifact_key = (
             store.output_key(job.tenant_id, job.operation_id, extension=scientific.OUTPUT_EXTENSION)
             if is_scientific
@@ -539,6 +541,10 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
             ),
             poll_interval_seconds=settings.RUNPOD_POLL_INTERVAL_SECONDS,
             on_update=persist_status,
+        )
+    except scientific.TransferLifetimeError as exc:
+        return _fail_job(
+            job_id, str(exc), log_prefix="RunPod", error_code="transfer_lifetime_exceeded",
         )
     except (
         ArtifactConfigurationError,
@@ -662,6 +668,7 @@ def _run_runpod_pod(job) -> dict[str, str]:
         if not image_digest:
             raise RunpodPodConfigurationError("RUNPOD_SCIENTIFIC_IMAGE_DIGEST is required for provenance")
         store = ArtifactStore.from_settings()
+        scientific.require_transfer_lifetime(store, scientific.timeout_seconds(job), "pod")
         output_artifact_key = store.output_key(
             job.tenant_id, job.operation_id, extension=scientific.OUTPUT_EXTENSION
         )
@@ -707,6 +714,10 @@ def _run_runpod_pod(job) -> dict[str, str]:
         envelope = _await_pod_result(job, client, store, pod_id, result_key, seen, deadline=deadline)
     except _PodJobCanceled:
         return {"status": "canceled"}
+    except scientific.TransferLifetimeError as exc:
+        return _fail_job(
+            job_id, str(exc), log_prefix="RunPod", error_code="transfer_lifetime_exceeded",
+        )
     except (
         ArtifactConfigurationError,
         ArtifactStorageError,

@@ -11,6 +11,7 @@ before the job is reported as succeeded.
 from __future__ import annotations
 
 import json
+import math
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
@@ -38,6 +39,9 @@ OUTPUT_EXTENSION = "tar.gz"
 TRANSFER_GRACE_SECONDS = 120
 # A Pod is billed from creation, while its image is pulled and it boots.
 POD_START_GRACE_SECONDS = 600
+SIGNED_URL_CLOCK_MARGIN_SECONDS = 30
+MAX_S3_PRESIGN_SECONDS = 7 * 24 * 60 * 60
+MAX_SERVERLESS_TTL_SECONDS = 7 * 24 * 60 * 60
 POD_RESULT_EXTENSION = "result.json"
 POD_COMMAND = ["/opt/worker/venv/bin/python", "-u", "/opt/worker/worker.py", "--pod"]
 _ERROR_CODE = re.compile(r"^([a-z][a-z0-9_]{2,63}): ")
@@ -49,6 +53,10 @@ class BudgetExceeded(Exception):
 
 class PricingUnavailable(Exception):
     """Paid execution is configured without a price to bound it."""
+
+
+class TransferLifetimeError(ArtifactValidationError):
+    """The provider window cannot safely use the available artifact grants."""
 
 
 class Resources(BaseModel):
@@ -131,6 +139,9 @@ def placement(resources: dict[str, Any] | Resources) -> str:
 
 
 def job_placement(job) -> str:
+    saved = job.kwargs_json.get("scientific_placement")
+    if saved in ("pod", "serverless"):
+        return saved
     return placement(((job.kwargs_json.get("params") or {}).get("resources")) or {})
 
 
@@ -145,7 +156,7 @@ def pod_price_per_second() -> Decimal:
 
 def estimate_usd(params: ScientificParams) -> Decimal:
     if placement(params.resources) == "pod":
-        seconds = params.resources.timeout_seconds + POD_START_GRACE_SECONDS + TRANSFER_GRACE_SECONDS
+        seconds = _provider_window_seconds(params.resources.timeout_seconds, "pod")
         return (pod_price_per_second() * seconds).quantize(Decimal("0.000001"))
     return price_per_second() * params.resources.timeout_seconds
 
@@ -298,7 +309,7 @@ def pod_request(
 
 def pod_deadline_seconds(job) -> int:
     """How long a Pod may live: the job's own time plus boot and transfers."""
-    return timeout_seconds(job) + POD_START_GRACE_SECONDS + TRANSFER_GRACE_SECONDS
+    return _provider_window_seconds(timeout_seconds(job), "pod")
 
 
 def pod_cost(
@@ -321,14 +332,44 @@ def timeout_seconds(job) -> int:
     return int(((job.kwargs_json.get("params") or {}).get("resources") or {})["timeout_seconds"])
 
 
+def _provider_window_seconds(seconds: int, target: str) -> int:
+    startup = POD_START_GRACE_SECONDS if target == "pod" else settings.RUNPOD_JOB_TIMEOUT_SECONDS
+    return seconds + startup + TRANSFER_GRACE_SECONDS
+
+
+def require_transfer_lifetime(store: ArtifactStore, seconds: int, target: str) -> None:
+    request_timeout = settings.RUNPOD_REQUEST_TIMEOUT_SECONDS
+    if request_timeout <= 0 or not math.isfinite(request_timeout):
+        raise TransferLifetimeError("The provider request timeout must be positive and finite")
+    if target == "serverless" and settings.RUNPOD_JOB_TIMEOUT_SECONDS < 0:
+        raise TransferLifetimeError("The Serverless queue allowance cannot be negative")
+    window = _provider_window_seconds(seconds, target)
+    if target == "serverless" and window > MAX_SERVERLESS_TTL_SECONDS:
+        raise TransferLifetimeError("The Serverless queue and execution window exceeds its maximum TTL")
+    # Leave margin for submit, a status request that crosses the deadline,
+    # the first cleanup request and clock skew.
+    required = window + 3 * math.ceil(request_timeout) + SIGNED_URL_CLOCK_MARGIN_SECONDS
+    lifetime = store.presign_seconds
+    if lifetime > MAX_S3_PRESIGN_SECONDS:
+        raise TransferLifetimeError("The artifact presign lifetime exceeds the S3 signing limit")
+    if lifetime < required:
+        raise TransferLifetimeError(
+            f"The {lifetime}-second artifact grants cannot cover the {required}-second "
+            f"{target} transfer window",
+        )
+
+
 def runpod_policy(job) -> dict[str, int]:
-    """RunPod kills the job past the runner's deadline, so the estimate holds."""
-    return {"executionTimeout": (timeout_seconds(job) + TRANSFER_GRACE_SECONDS) * 1000}
+    """Bind both active execution and the complete provider queue lifetime."""
+    return {
+        "executionTimeout": (timeout_seconds(job) + TRANSFER_GRACE_SECONDS) * 1000,
+        "ttl": control_deadline_seconds(job) * 1000,
+    }
 
 
 def control_deadline_seconds(job) -> int:
     """How long the control plane polls: the job's own time plus queue and cold start."""
-    return timeout_seconds(job) + TRANSFER_GRACE_SECONDS + settings.RUNPOD_JOB_TIMEOUT_SECONDS
+    return _provider_window_seconds(timeout_seconds(job), "serverless")
 
 
 def cost_from_status(state: dict[str, Any]) -> Decimal | None:

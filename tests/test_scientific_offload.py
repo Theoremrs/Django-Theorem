@@ -62,6 +62,7 @@ class MemoryS3:
 
     def __init__(self):
         self.objects: dict[str, bytes] = {}
+        self.presign_seconds = 1800
 
     def generate_presigned_url(self, operation, *, Params, ExpiresIn, HttpMethod):
         query = urlencode({k: v for k, v in Params.items() if k != "Bucket"} | {"expires": ExpiresIn})
@@ -91,7 +92,7 @@ def s3(monkeypatch):
             secret_access_key="test",
             region="auto",
             bucket="theorem-artifacts",
-            presign_seconds=900,
+            presign_seconds=memory.presign_seconds,
             max_bytes=1024 * 1024,
             client=memory,
         )
@@ -184,7 +185,7 @@ def test_content_upload_mints_a_content_addressed_gzip_put(client, s3):
     assert response.status_code == 200, response.content
     data = response.json()
     assert data["artifact_key"] == _content_key(client.tenant)
-    assert data["expires_in_seconds"] == 900
+    assert data["expires_in_seconds"] == 1800
     assert data["required_headers"] == {"Content-Type": "application/gzip"}
     assert data["upload_url"].startswith("https://storage.example/put_object?")
     assert "ContentType=application%2Fgzip" in data["upload_url"]
@@ -625,7 +626,7 @@ def test_runpod_task_runs_the_bundle_and_verifies_the_result(client, s3, runpod,
     fake = runpod.instances[0]
     assert outcome["status"] == "succeeded", job.error
     assert fake.endpoint_id == "scientific-endpoint"
-    assert fake.policy == {"executionTimeout": (600 + scientific.TRANSFER_GRACE_SECONDS) * 1000}
+    assert fake.policy == {"executionTimeout": 720_000, "ttl": 1_620_000}
     assert fake.submitted["contract"] == "theorem.scientific_python.v1"
     assert fake.submitted["input"]["read_url"].startswith("https://storage.example/get_object?")
     assert "ContentType=application%2Fgzip" in fake.submitted["output"]["write_url"]
@@ -721,6 +722,25 @@ POD = RUNPOD | {"RUNPOD_SCIENTIFIC_POD_PRICE_PER_HOUR_USD": "0.72"}
 POD_RESOURCES = {"gpu": "cuda", "timeout_seconds": 600, "placement": "pod"}
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("placement", ["pod", "serverless"])
+@override_settings(**(RUNPOD | {
+    "RUNPOD_SCIENTIFIC_POD_PRICE_PER_HOUR_USD": "0.72",
+    "ARTIFACT_PRESIGN_SECONDS": 3600,
+}))
+def test_invoke_refuses_a_job_that_outlasts_its_store_presigns(client, s3, queued, placement):
+    s3.presign_seconds = 900
+    s3.objects[_content_key(client.tenant)] = BUNDLE
+    body = _invoke_body(client.tenant, resources={**POD_RESOURCES, "placement": placement})
+
+    response = _post(client, "/internal/offload/invoke", body)
+
+    assert response.status_code == 400
+    assert "900-second" in response.json()["detail"]
+    assert not Job.objects.filter(tenant=client.tenant).exists()
+    assert queued == []
+
+
 class FakePods:
     """Plays RunPod's Pod API and the worker inside the Pod."""
 
@@ -761,6 +781,25 @@ def pods(monkeypatch, s3):
     FakePods.s3 = s3
     monkeypatch.setattr("apps.orchestration.tasks.RunpodPodClient", FakePods)
     return FakePods
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("placement", ["pod", "serverless"])
+@override_settings(**(RUNPOD | {"RUNPOD_SCIENTIFIC_POD_PRICE_PER_HOUR_USD": "0.72"}))
+def test_worker_refuses_if_transfer_lifetime_shrank_before_dispatch(
+    client, s3, pods, runpod, placement,
+):
+    s3.presign_seconds = 900
+    pods.report = lambda fake, request: None
+    job = _running_job(client.tenant, resources={**POD_RESOURCES, "placement": placement})
+
+    result = run_offload_python(str(job.id))
+
+    assert result["status"] == "failed"
+    job.refresh_from_db()
+    assert job.error_code == "transfer_lifetime_exceeded"
+    assert pods.instances == []
+    assert runpod.instances == []
 
 
 @pytest.mark.django_db
