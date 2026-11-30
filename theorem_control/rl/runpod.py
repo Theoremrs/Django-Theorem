@@ -18,6 +18,10 @@ class RunpodPodConfigurationError(RuntimeError):
 class RunpodPodApiError(RuntimeError):
     """The RunPod Pod API rejected a request or returned an invalid response."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class RunpodPodTimeoutError(RuntimeError):
     """A Pod did not reach a terminal state before its deadline."""
@@ -33,6 +37,7 @@ class RunpodPodClient:
     """Small client for ``https://api.runpod.io/v2/pods``; REST v1 is retired."""
 
     TERMINAL_STATUSES = frozenset({"EXITED", "ERROR", "TERMINATED"})
+    LIST_MAX_PAGES = 5
 
     def __init__(
         self,
@@ -70,7 +75,8 @@ class RunpodPodClient:
                 # RunPod's body says why (a 422 names the field it refused).
                 detail = exc.response.text.strip()[:500]
                 raise RunpodPodApiError(
-                    f"RunPod {method} {url} failed: {exc.response.status_code} {detail}"
+                    f"RunPod {method} {url} failed: {exc.response.status_code} {detail}",
+                    status_code=exc.response.status_code,
                 ) from exc
             except httpx.HTTPError as exc:
                 raise RunpodPodApiError(f"RunPod {method} {url} failed: {exc}") from exc
@@ -99,6 +105,38 @@ class RunpodPodClient:
 
     def get(self, pod_id: str) -> dict[str, Any]:
         return self._request("GET", f"pods/{quote(pod_id, safe='')}")
+
+    def find_owned_pod(self, name: str) -> dict[str, Any] | None:
+        """Find a unique exact name among a bounded listing of account-owned Pods."""
+        params: dict[str, str | int] = {"limit": 100}
+        match = None
+        cursors = set()
+        for _ in range(self.LIST_MAX_PAGES):
+            page = self._request("GET", "pods", params=params)
+            pods, pagination = page.get("pods"), page.get("pagination")
+            if not isinstance(pods, list) or not isinstance(pagination, dict):
+                raise RunpodPodApiError("RunPod did not return a paginated Pod list")
+            for pod in pods:
+                if not isinstance(pod, dict) or not isinstance(pod.get("name"), str):
+                    raise RunpodPodApiError("RunPod returned an invalid listed Pod")
+                if pod["name"] != name:
+                    continue
+                if match is not None or not isinstance(pod.get("id"), str) or not pod["id"]:
+                    raise RunpodPodApiError("The persisted Pod name did not identify one resource")
+                match = {"id": pod["id"], "name": name, "cost": pod.get("cost")}
+            if pagination.get("hasNextPage") is False:
+                return match
+            cursor = pagination.get("nextCursor")
+            if (
+                pagination.get("hasNextPage") is not True
+                or not isinstance(cursor, str)
+                or not cursor
+                or cursor in cursors
+            ):
+                raise RunpodPodApiError("RunPod returned an invalid Pod list cursor")
+            cursors.add(cursor)
+            params["cursor"] = cursor
+        raise RunpodPodApiError("RunPod account Pod listing exceeded the recovery limit")
 
     def terminate(self, pod_id: str) -> None:
         self._request("DELETE", f"pods/{quote(pod_id, safe='')}")

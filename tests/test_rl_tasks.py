@@ -8,7 +8,50 @@ import httpx
 import pytest
 
 from theorem_control.rl.ingest import parse_traces
-from theorem_control.rl.runpod import RunpodPodClient, RunpodPodTimeoutError
+from theorem_control.rl.runpod import RunpodPodApiError, RunpodPodClient, RunpodPodTimeoutError
+
+
+def test_pod_recovery_observes_one_exact_name_across_provider_pages():
+    calls = []
+
+    def list_pods(request):
+        assert request.method == "GET"
+        assert request.url.path == "/v2/pods"
+        cursor = request.url.params.get("cursor")
+        calls.append(cursor)
+        if cursor is None:
+            body = {
+                "pods": [{"id": "other", "name": "owned-attempt-other"}],
+                "pagination": {"hasNextPage": True, "nextCursor": "second"},
+            }
+        else:
+            assert cursor == "second"
+            body = {
+                "pods": [{"id": "ours", "name": "owned-attempt", "cost": 0.72, "env": {}}],
+                "pagination": {"hasNextPage": False, "nextCursor": None},
+            }
+        return httpx.Response(200, json=body)
+
+    client = RunpodPodClient(api_key="test", client=httpx.Client(transport=httpx.MockTransport(list_pods)))
+    assert client.find_owned_pod("owned-attempt") == {
+        "id": "ours", "name": "owned-attempt", "cost": 0.72,
+    }
+    assert calls == [None, "second"]
+
+
+def test_pod_recovery_refuses_an_ambiguous_listed_name():
+    def duplicates(request):
+        return httpx.Response(200, json={
+            "pods": [
+                {"id": "one", "name": "owned-attempt"},
+                {"id": "two", "name": "owned-attempt"},
+            ],
+            "pagination": {"hasNextPage": False, "nextCursor": None},
+        })
+
+    client = RunpodPodClient(api_key="test", client=httpx.Client(transport=httpx.MockTransport(duplicates)))
+    with pytest.raises(RunpodPodApiError, match="did not identify one resource"):
+        client.find_owned_pod("owned-attempt")
 
 
 def test_trace_parser_rejects_forged_digest_and_tripwire_reward():

@@ -17,7 +17,8 @@ from typing import Any, Literal
 from uuid import UUID
 
 from django.conf import settings
-from django.db.models import Sum
+from django.db import transaction
+from django.db.models import Q, Sum
 from django.utils import timezone
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -150,13 +151,13 @@ def estimate_usd(params: ScientificParams) -> Decimal:
 
 
 def reserved_usd(tenant_id: UUID) -> Decimal:
-    """Estimates of the tenant's jobs that are still running: spend not yet metered."""
+    """Unsettled estimates, including Pods with pending cleanup."""
     from apps.orchestration.models import Job
 
     total = Job.objects.filter(
+        _outstanding_reservation(),
         tenant_id=tenant_id,
-        status__in=(Job.Status.QUEUED, Job.Status.RUNNING),
-        estimated_cost_usd__isnull=False,
+        operation=OPERATION,
     ).aggregate(total=Sum("estimated_cost_usd"))["total"]
     return total or Decimal(0)
 
@@ -171,24 +172,30 @@ def _usd_setting(name: str) -> Decimal:
     return value
 
 
+def _outstanding_reservation(month_start=None) -> Q:
+    from apps.orchestration.models import Job
+
+    active = Q(status__in=(Job.Status.QUEUED, Job.Status.RUNNING))
+    if month_start is not None:
+        active &= Q(created_at__gte=month_start)
+    pending_pod = Q(pod_attempt__isnull=False, pod_attempt__closed_at__isnull=True)
+    return Q(cost_usd__isnull=True) & (active | pending_pod)
+
+
 def month_spend_usd() -> Decimal:
-    """What scientific jobs cost on RunPod this calendar month, across every
-    tenant: metered jobs at their cost, queued and running ones at their
-    estimate."""
+    """Read accepted cost and unsettled liability in one database snapshot."""
     from apps.orchestration.models import Job
 
     now = timezone.now()
-    month = Job.objects.filter(
-        operation=OPERATION,
-        created_at__gte=now.replace(day=1, hour=0, minute=0, second=0, microsecond=0),
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    recorded_this_month = Q(pod_attempt__closed_at__gte=month_start) | Q(
+        pod_attempt__isnull=True, created_at__gte=month_start,
     )
-    spent = month.aggregate(total=Sum("cost_usd"))["total"] or Decimal(0)
-    reserved = month.filter(
-        status__in=(Job.Status.QUEUED, Job.Status.RUNNING),
-        cost_usd__isnull=True,
-        estimated_cost_usd__isnull=False,
-    ).aggregate(total=Sum("estimated_cost_usd"))["total"] or Decimal(0)
-    return spent + reserved
+    totals = Job.objects.filter(operation=OPERATION).aggregate(
+        spent=Sum("cost_usd", filter=recorded_this_month),
+        reserved=Sum("estimated_cost_usd", filter=_outstanding_reservation(month_start)),
+    )
+    return (totals["spent"] or Decimal(0)) + (totals["reserved"] or Decimal(0))
 
 
 def enforce_spend_limits(estimate: Decimal) -> None:
@@ -210,11 +217,15 @@ def enforce_spend_limits(estimate: Decimal) -> None:
 
 def enforce_budget(tenant_id: UUID, estimate: Decimal, params: ScientificParams) -> None:
     """Refuse before queueing; the caller holds the tenant row lock."""
+    from apps.orchestration.models import ScientificBudgetGate
+
     max_usd = params.budget.max_usd
     if max_usd is not None and estimate > Decimal(str(max_usd)):
         raise BudgetExceeded(
             f"estimated cost ${estimate:.6f} exceeds budget.max_usd ${Decimal(str(max_usd)):.6f}"
         )
+    # Keep this lock until the same transaction inserts the admitted Job.
+    ScientificBudgetGate.objects.select_for_update().get_or_create(pk=1)
     enforce_spend_limits(estimate)
     allowance = credit_allowance(tenant_id, timezone.now().date())
     if allowance.limit_usd is None:
@@ -260,7 +271,7 @@ def runpod_input(
 
 
 def pod_request(
-    job, *, store: ArtifactStore, output_artifact_key: str, result_artifact_key: str
+    job, *, store: ArtifactStore, output_artifact_key: str, result_artifact_key: str, name: str,
 ) -> dict[str, Any]:
     """A Pod of its own for one job: the worker's request rides in its
     environment, with a presigned PUT for the handler's result."""
@@ -271,7 +282,7 @@ def pod_request(
         job.tenant_id, result_artifact_key, content_type="application/json"
     )
     pod = {
-        "name": f"theorem-scientific-{str(job.id)[:12]}",
+        "name": name,
         "image": settings.RUNPOD_SCIENTIFIC_IMAGE_DIGEST,
         "cloud": settings.RUNPOD_SCIENTIFIC_POD_CLOUD_TYPE,
         # torch's CUDA 13 wheels need a driver that supports CUDA 13.
@@ -290,12 +301,17 @@ def pod_deadline_seconds(job) -> int:
     return timeout_seconds(job) + POD_START_GRACE_SECONDS + TRANSFER_GRACE_SECONDS
 
 
-def pod_cost(state: dict[str, Any], seconds: float) -> Decimal:
+def pod_cost(
+    state: dict[str, Any], seconds: float, *, quoted_hourly_usd: Decimal | None = None,
+) -> Decimal:
     """The Pod's hourly rate as RunPod reports it (``cost``), else the configured
     one, for the time from creation to termination."""
     raw = state.get("cost")
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
-        per_second = Decimal(str(raw)) / 3600
+    rate = Decimal(str(raw)) if type(raw) in (int, float) else Decimal(0)
+    if rate.is_finite() and rate > 0:
+        per_second = rate / 3600
+    elif quoted_hourly_usd is not None:
+        per_second = quoted_hourly_usd / 3600
     else:
         per_second = pod_price_per_second()
     return (per_second * Decimal(str(max(seconds, 0)))).quantize(Decimal("0.000001"))
@@ -328,16 +344,27 @@ def cost_from_status(state: dict[str, Any]) -> Decimal | None:
 
 
 def charge(job, cost: Decimal) -> None:
-    """Record the actual cost on the job and meter it against the period credit."""
+    """Settle the job cost and update credit in the same transaction once."""
     from apps.billing.usage import accumulate
+    from apps.orchestration.models import Job
+    from apps.tenancy.models import Tenant
 
-    job.cost_usd = cost
-    job.save(update_fields=["cost_usd", "updated_at"])
-    micros = int(cost * MICROS_PER_USD)
-    if micros <= 0 or job.tenant_id is None:
-        return
-    allowance = credit_allowance(job.tenant_id, timezone.now().date())
-    accumulate(job.tenant_id, CREDIT_METER, micros, allowance.period_start, allowance.period_end)
+    with transaction.atomic():
+        if job.tenant_id is not None:
+            Tenant.objects.select_for_update().get(pk=job.tenant_id)
+        locked = Job.objects.select_for_update().get(pk=job.pk)
+        if locked.cost_usd is not None:
+            job.cost_usd = locked.cost_usd
+            return
+        locked.cost_usd = cost
+        locked.save(update_fields=["cost_usd", "updated_at"])
+        micros = int(cost * MICROS_PER_USD)
+        if micros > 0 and locked.tenant_id is not None:
+            allowance = credit_allowance(locked.tenant_id, timezone.now().date())
+            accumulate(
+                locked.tenant_id, CREDIT_METER, micros, allowance.period_start, allowance.period_end
+            )
+        job.cost_usd = cost
 
 
 def output_descriptor(output: Any) -> tuple[str, int]:

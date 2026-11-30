@@ -29,7 +29,7 @@ from apps.orchestration.artifacts import (
     ArtifactValidationError,
     is_sha256_digest,
 )
-from apps.orchestration.models import Job
+from apps.orchestration.models import Job, ScientificPodAttempt
 from apps.orchestration.tasks import dispatch_offload, cancel_job_task
 from apps.tenancy.models import Tenant
 
@@ -106,6 +106,8 @@ class JobStatusResponse(Schema):
     error_code: str = ""
     logs: str = ""
     cost_usd: float | None = None
+    provider_cleanup_pending: bool = False
+    provider_cost_pending: bool = False
 
 
 def _enforce_concurrent_job_quota(tenant_id: UUID) -> None:
@@ -292,6 +294,11 @@ def invoke_offload(request, body: InvokeRequest):
 def get_offload_job(request, job_id: UUID):
     principal = require_machine_key(request, scope=OFFLOAD_READ_SCOPE)
     job = get_object_or_404(Job, id=job_id, tenant_id=principal.tenant.id)
+    pending_attempt = None
+    if job.operation == scientific.OPERATION and job.status not in ACTIVE_JOB_STATUSES:
+        pending_attempt = ScientificPodAttempt.objects.filter(
+            job_id=job.id, closed_at__isnull=True,
+        ).values("terminated_at").first()
     output = None
     if job.status == Job.Status.SUCCEEDED and job.output_payload_digest:
         download_url = ""
@@ -318,6 +325,8 @@ def get_offload_job(request, job_id: UUID):
         error_code=job.error_code,
         logs=job.logs,
         cost_usd=None if job.cost_usd is None else float(job.cost_usd),
+        provider_cleanup_pending=pending_attempt is not None and pending_attempt["terminated_at"] is None,
+        provider_cost_pending=pending_attempt is not None,
     )
 
 
