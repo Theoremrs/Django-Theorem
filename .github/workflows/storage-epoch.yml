@@ -25,6 +25,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-16
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
-          python -m pip install 'Django>=5,<6' django-environ 'psycopg[binary]>=3.1' pytest pytest-django celery redis httpx
+          python -m pip install 'Django>=5,<6' django-environ 'psycopg[binary]>=3.1' pytest pytest-django celery redis httpx boto3 pyarrow django-ninja
       - name: Verify adoption with two separate PostgreSQL clusters
         run: scripts/test_storage_epoch.sh
