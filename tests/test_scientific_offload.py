@@ -1396,3 +1396,44 @@ def test_serverless_provider_id_cannot_settle_two_attempts(client, s3, runpod, m
     with pytest.raises(CommandError, match="already bound to another attempt"):
         call_command("resolve_scientific_serverless_attempt", str(outstanding.id), str(receipt))
     assert Usage.objects.get(tenant=client.tenant).counters["credit_usd_micros"] == 1_000
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("placement", ["pod", "serverless"])
+@override_settings(**(RUNPOD | {"RUNPOD_SCIENTIFIC_POD_PRICE_PER_HOUR_USD": "0.72", "ARTIFACT_IMMUTABLE_OFFLOAD_RESULTS": True}))
+def test_completed_worker_report_survives_interruption_in_provider_settlement(
+    client, s3, runpod, pods, monkeypatch, placement
+):
+    class WorkerStopped(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise WorkerStopped
+
+    payload = b"returned scientific output"
+    descriptor = {"payload_digest": "sha256:" + hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}
+    s3.objects[_content_key(client.tenant)] = BUNDLE
+    if placement == "pod":
+        job = _running_job(client.tenant, resources=POD_RESOURCES)
+        pods.report = lambda fake, request: {"output": descriptor}
+        monkeypatch.setattr(pods, "terminate", stop)
+        provider = pods
+    else:
+        job = _running_job(client.tenant)
+        runpod.finish = lambda fake, options: {
+            "status": "COMPLETED", "output": {"output": descriptor}, "executionTime": 2500,
+        }
+        monkeypatch.setattr("apps.orchestration.tasks.serverless_attempts.observe", stop)
+        provider = runpod
+
+    with pytest.raises(WorkerStopped):
+        run_offload_python(str(job.id))
+    job.refresh_from_db()
+    assert job.status == Job.Status.RUNNING
+    assert job.output_publication_after is not None
+    report = job.output_publication
+    assert report["result"]["output"]["output"] == descriptor
+    assert report["remote_id"] == ("pod-1" if placement == "pod" else "rp-remote-1")
+    assert not job.output_artifact_version_id
+    assert run_offload_python(str(job.id))["status"] == Job.Status.RUNNING
+    assert len(provider.instances) == 1
