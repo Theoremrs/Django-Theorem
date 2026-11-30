@@ -307,6 +307,18 @@ python -m pytest -q tests/test_scientific_offload.py \
   -k 'admitted_serverless or existing_serverless_running_row or serverless_lost_ack or serverless_restarts_from_known_id'
 ```
 
+From a fresh Linux x86-64 checkout with the test dependencies and a local
+Docker Unix socket, run the same process check as GitHub Actions:
+
+```bash
+env -u DATABASE_URL bash scripts/ci/test-offload-minio.sh --process
+```
+
+It starts disposable PostgreSQL, MinIO and Valkey, interrupts a real Celery
+worker before its provider attempt, then checks recovery through Celery Beat
+after the broker restarts. It also checks that a lost response from the
+loopback provider keeps the reservation and submits only once.
+
 After the provider window, a Django operator can settle an unresolved
 Serverless attempt with verified provider evidence. Run
 `python manage.py resolve_scientific_serverless_attempt <attempt_id> <receipt.json>`.

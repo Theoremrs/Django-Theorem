@@ -7,6 +7,7 @@ on:
       - 'scripts/ci/test-offload-minio.sh'
       - 'apps/orchestration/**'
       - 'tests/test_offload_minio.py'
+      - 'tests/test_offload_process_recovery.py'
       - 'tests/test_scientific_offload.py'
       - 'theorem_control/settings.py'
       - 'pyproject.toml'
@@ -50,10 +51,10 @@ jobs:
             'redis==8.2.0' 'httpx==0.29.0' 'sprites-py==0.7.2' 'workos==10.9.0' \
             'boto3==1.44.14' 'pyarrow==26.0.1' 'pytest==9.2.0' 'pytest-django==4.14.0' \
             'numpy==2.5.5' 'networkx==3.6.1' 'pygraphviz==2.0.1' 'diagrams==0.25.1'
-      - name: Verify pinned downloads through Django, MinIO and PostgreSQL
+      - name: Verify pinned downloads and recover a stopped worker on a real broker
         env:
           DATABASE_URL: postgresql://offload_fixture:offload_fixture@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/offload_fixture
-        run: bash scripts/ci/test-offload-minio.sh
+        run: bash scripts/ci/test-offload-minio.sh --process
 
       - name: Qualify scientific Serverless claims and provider recovery
         env:
