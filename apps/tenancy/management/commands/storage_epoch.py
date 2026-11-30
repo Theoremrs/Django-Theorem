@@ -46,10 +46,10 @@ def placement(tenant, store, action):
 
 
 class Command(BaseCommand):
-    help = "Install, reserve, activate or resolve an independent hosted storage epoch."
+    help = "Administer an independent hosted storage epoch or verify an offline registry restore."
 
     def add_arguments(self, parser):
-        parser.add_argument("action", choices=("install", "reserve", "activate", "resolve"))
+        parser.add_argument("action", choices=("install", "reserve", "activate", "resolve", "verify-restore"))
         parser.add_argument("--request", help="Bounded operator request JSON")
         parser.add_argument("--fence-evidence", help="Verified offline source fencing record for activation")
 
@@ -66,6 +66,11 @@ class Command(BaseCommand):
                     query = json.loads(document(request, 16384))
                     state = epochs.resolve(registry, query)
                     return json.dumps(state)
+                if action == "verify-restore":
+                    if not request:
+                        raise epochs.EpochError("registry recovery requires the latest protected decision record")
+                    evidence = json.loads(document(request, 16384))
+                    return json.dumps(epochs.verify_restore(registry, evidence))
                 with connect("STORAGE_EPOCH_CATALOG_PROBE_DSN") as catalog:
                     if action == "install":
                         epochs.install(registry, catalog)
