@@ -55,7 +55,10 @@ jobs:
           DATABASE_URL: postgresql://offload_fixture:offload_fixture@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/offload_fixture
         run: bash scripts/ci/test-offload-minio.sh
 
-      - name: Recover a scientific report interrupted during provider settlement
+      - name: Qualify scientific Serverless claims and provider recovery
         env:
           DATABASE_URL: postgresql://offload_fixture:offload_fixture@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/offload_fixture
-        run: python -m pytest -q tests/test_scientific_offload.py -k completed_worker_report_survives_interruption_in_provider_settlement
+        run: >-
+          python -m pytest -q tests/test_scientific_offload.py
+          -k 'admitted_serverless or existing_serverless_running_row or serverless_lost_ack
+          or serverless_restarts_from_known_id or completed_worker_report_survives_interruption_in_provider_settlement'

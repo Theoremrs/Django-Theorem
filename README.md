@@ -290,6 +290,23 @@ the existing cost and cleanup flags. Existing workers and their in-flight
 jobs need to drain before this change controls all scientific submissions.
 [Serverless request behavior](https://docs.runpod.io/serverless/endpoints/send-requests) · [Serverless operations](https://docs.runpod.io/serverless/endpoints/operation-reference)
 
+For a durably admitted Serverless Job, the worker prepares transfer grants and
+the provider request while status is `queued`. Django records `started_at`,
+advances to `running`, and creates the attempt in one transaction. The normal
+dispatch sweep can resend the same Job after a worker stops during preparation.
+From the attempt commit onward, a missing provider acknowledgement follows the
+existing uncertain-effect rules and the original reservation stays held. An
+older `running` Job with no attempt also stays held. Use its original worker
+and provider evidence to determine the outcome before taking action.
+
+With `DATABASE_URL` set to a disposable PostgreSQL server, run the claim and
+recovery tests with the local provider fixtures:
+
+```bash
+python -m pytest -q tests/test_scientific_offload.py \
+  -k 'admitted_serverless or existing_serverless_running_row or serverless_lost_ack or serverless_restarts_from_known_id'
+```
+
 After the provider window, a Django operator can settle an unresolved
 Serverless attempt with verified provider evidence. Run
 `python manage.py resolve_scientific_serverless_attempt <attempt_id> <receipt.json>`.
