@@ -278,12 +278,12 @@ A finished job can still report `provider_cleanup_pending` or
 confirms termination without the original billable lifetime.
 
 For scientific Serverless, Django saves the attempt, endpoint and quoted USD
-rate before sending `/run`. It records the provider job ID as soon as it
-receives it. Subsequent deliveries keep the original attempt. Beat reads
+rate before sending `/run` with the attempt ID for audit correlation. It binds
+the provider job ID to one attempt per endpoint as soon as it receives it.
+Subsequent deliveries keep the original attempt. Beat reads
 `/status` using that endpoint and ID and settles from terminal
-`executionTime` at the saved rate. Exit without a trustworthy meter keeps the
-estimate outstanding. A lost submit acknowledgement, timeout, expired TTL or
-missing status does not establish whether execution was billed. A documented
+`executionTime` at the saved rate. A lost submit acknowledgement, timeout,
+expired TTL or missing meter leaves the estimate outstanding. A documented
 HTTP 401 submit refusal releases the estimate without debiting usage.
 The job API exposes `provider_attempt_id` and `provider_disposition` alongside
 the existing cost and cleanup flags. Existing workers and their in-flight

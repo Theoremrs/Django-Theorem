@@ -1,6 +1,6 @@
 """One durable provider launch per scientific Job."""
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from .models import Job, ScientificAttempt
@@ -30,9 +30,13 @@ def record_provider_id(attempt: ScientificAttempt, provider_id: str) -> None:
     """Persist an acknowledged identity before taking any action on it."""
     if not isinstance(provider_id, str) or not provider_id or provider_id != provider_id.strip() or len(provider_id) > 128:
         raise InvalidProviderIdentity("RunPod returned an invalid resource identifier")
-    ScientificAttempt.objects.filter(pk=attempt.pk, provider_id="", closed_at__isnull=True).update(
-        provider_id=provider_id,
-    )
+    try:
+        with transaction.atomic():
+            ScientificAttempt.objects.filter(pk=attempt.pk, provider_id="", closed_at__isnull=True).update(
+                provider_id=provider_id,
+            )
+    except IntegrityError as exc:
+        raise InvalidProviderIdentity("RunPod identifier is already bound to another attempt") from exc
     attempt.refresh_from_db(fields=["provider_id"])
     if attempt.provider_id != provider_id:
         raise InvalidProviderIdentity("RunPod returned a conflicting resource identifier")

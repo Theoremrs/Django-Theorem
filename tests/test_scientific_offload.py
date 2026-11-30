@@ -700,7 +700,9 @@ def test_runpod_task_refuses_a_result_whose_digest_differs(client, s3, runpod, p
 
 @pytest.mark.django_db
 @override_settings(**RUNPOD)
-def test_runpod_task_cancels_the_remote_job_when_cancelled_while_polling(client, s3, runpod, provenance):
+def test_runpod_task_cancels_the_remote_job_when_cancelled_while_polling(
+    client, s3, runpod, provenance, monkeypatch,
+):
     s3.objects[_content_key(client.tenant)] = BUNDLE
 
     def wait(self, job_id, **kwargs):
@@ -708,7 +710,7 @@ def test_runpod_task_cancels_the_remote_job_when_cancelled_while_polling(client,
         kwargs["on_update"]({"status": "IN_PROGRESS"})
         raise AssertionError("polling must stop once the job is cancelled")
 
-    runpod.wait = wait
+    monkeypatch.setattr(runpod, "wait", wait)
     job = _running_job(client.tenant)
 
     assert run_offload_python(str(job.id)) == {"status": "canceled"}
@@ -1151,7 +1153,7 @@ def test_serverless_concurrent_worker_sees_committed_attempt_before_post(client,
     requests = []
 
     def submit(self, payload, **kwargs):
-        requests.append(self.endpoint_id)
+        requests.append((self.endpoint_id, payload["attempt_id"]))
         posting.set()
         assert release.wait(timeout=5)
         raise RunpodApiError("upstream error", status_code=503)
@@ -1175,7 +1177,7 @@ def test_serverless_concurrent_worker_sees_committed_attempt_before_post(client,
         finally:
             release.set()
         assert started.result(timeout=5)["status"] == "failed"
-    assert requests == ["scientific-endpoint"]
+    assert requests == [("scientific-endpoint", str(attempt.id))]
     assert scientific.month_spend_usd() == job.estimated_cost_usd
 
 
@@ -1347,3 +1349,50 @@ def test_serverless_crash_before_ack_expires_job_but_retains_stake(client, s3, r
     assert job.error_code == "serverless_submit_outcome_unknown"
     assert len(runpod.instances) == 1
     assert scientific.reserved_usd(client.tenant.id) == job.estimated_cost_usd
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_serverless_never_launches_with_an_admitted_zero_rate(client, s3, runpod):
+    job = _running_job(client.tenant)
+    job.kwargs_json["scientific_serverless_rate"] = "0"
+    job.save(update_fields=["kwargs_json"])
+
+    assert run_offload_python(str(job.id))["status"] == "failed"
+    assert not any(instance.submitted for instance in runpod.instances)
+    assert scientific.reserved_usd(client.tenant.id) == 0
+
+
+@pytest.mark.django_db(transaction=True)
+@override_settings(**RUNPOD)
+def test_serverless_provider_id_cannot_settle_two_attempts(client, s3, runpod, monkeypatch, tmp_path):
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+
+    from apps.orchestration.models import ScientificAttempt
+
+    monkeypatch.setattr(runpod, "finish", lambda self, _: {
+        "status": "FAILED", "executionTime": 2_500, "error": "worker failed",
+    }, raising=False)
+    first, second = _running_job(client.tenant), _running_job(client.tenant)
+    assert run_offload_python(str(first.id))["status"] == "failed"
+    assert run_offload_python(str(second.id))["status"] == "failed"
+    stored = ScientificAttempt.objects.get(job=first)
+    outstanding = ScientificAttempt.objects.get(job=second)
+    second.refresh_from_db()
+    assert stored.provider_id == "rp-remote-1"
+    assert outstanding.provider_id == ""
+    assert second.error_code == "serverless_submit_outcome_unknown"
+    assert scientific.reserved_usd(client.tenant.id) == second.estimated_cost_usd
+    assert Usage.objects.get(tenant=client.tenant).counters["credit_usd_micros"] == 1_000
+
+    ScientificAttempt.objects.filter(pk=outstanding.id).update(provider_deadline=timezone.now() - timedelta(seconds=1))
+    receipt = tmp_path / "duplicate-provider-receipt.json"
+    receipt.write_text(json.dumps({
+        "attempt_id": str(outstanding.id), "endpoint_id": outstanding.endpoint_id,
+        "resolution": "metered", "source": "provider receipt", "provider_id": stored.provider_id,
+        "cost_usd": "0.001000",
+    }))
+    with pytest.raises(CommandError, match="already bound to another attempt"):
+        call_command("resolve_scientific_serverless_attempt", str(outstanding.id), str(receipt))
+    assert Usage.objects.get(tenant=client.tenant).counters["credit_usd_micros"] == 1_000

@@ -130,6 +130,13 @@ class ScientificAttempt(models.Model):
 
     class Meta:
         db_table = "control_scientific_pod_attempt"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["endpoint_id", "provider_id"],
+                condition=models.Q(placement="serverless") & ~models.Q(provider_id=""),
+                name="control_scientific_serverless_id_uniq",
+            ),
+        ]
 
     @property
     def provider_name(self) -> str:

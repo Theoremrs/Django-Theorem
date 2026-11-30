@@ -164,8 +164,11 @@ def _settle(
                 raise ResolutionConflict("The attempt is still within its provider window")
             if current.provider_id and current.provider_id != receipt_provider_id:
                 raise ResolutionConflict("The receipt does not match the stored provider job ID")
-            if receipt_provider_id:
-                current.provider_id = receipt_provider_id
+            if receipt_provider_id and not current.provider_id:
+                try:
+                    scientific_attempts.record_provider_id(current, receipt_provider_id)
+                except scientific_attempts.InvalidProviderIdentity as exc:
+                    raise ResolutionConflict(str(exc)) from exc
         if cost is not None:
             scientific.charge(job, cost)
         current.disposition = disposition

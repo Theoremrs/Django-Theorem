@@ -470,9 +470,9 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
             if is_scientific
             else store.output_key(job.tenant_id, job.operation_id)
         )
-        endpoint_id = _runpod_endpoint_id(job.operation)
+        endpoint_id = _runpod_endpoint_id(job.operation).strip()
         image_digest = _runpod_image_digest(job.operation)
-        if not endpoint_id:
+        if not endpoint_id or (is_scientific and len(endpoint_id) > 128):
             raise RunpodConfigurationError(
                 "RunPod endpoint id is required for the selected operation"
             )
@@ -491,6 +491,7 @@ def _run_runpod_offload(job_id: str) -> dict[str, str]:
             if attempt is None:
                 job.refresh_from_db(fields=["status"])
                 return {"status": job.status}
+            payload["attempt_id"] = str(attempt.id)
             try:
                 submitted = client.submit(payload, policy=policy)
                 scientific_attempts.record_provider_id(attempt, submitted.job_id)

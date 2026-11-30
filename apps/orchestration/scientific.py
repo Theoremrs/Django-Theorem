@@ -132,9 +132,13 @@ def price_per_second() -> Decimal:
 
 def serverless_rate(job) -> Decimal:
     saved = job.kwargs_json.get("scientific_serverless_rate")
-    if saved is None:
-        return price_per_second()
-    return Decimal(saved)
+    try:
+        rate = price_per_second() if saved is None else Decimal(saved)
+    except (InvalidOperation, TypeError) as exc:
+        raise PricingUnavailable("Scientific Job has an invalid Serverless quote") from exc
+    if not rate.is_finite() or rate <= 0 or len(str(rate)) > 128:
+        raise PricingUnavailable("Scientific Job requires a positive Serverless quote for paid execution")
+    return rate
 
 
 def placement(resources: dict[str, Any] | Resources) -> str:
