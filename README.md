@@ -145,7 +145,7 @@ Django sets `search_path=control,public`. Settings force
 ## HTTP surface
 
 - `POST /webhooks/workos` — verifies the WorkOS signature, then queues the account sync
-- `POST /internal/offload/invoke` — enqueue a tenant-bound Celery task
+- `POST /internal/offload/invoke` — accept a tenant-bound offload job for dispatch
 - `POST /internal/offload/artifact-upload` — mint a tenant-scoped, short-lived Arrow upload URL
 - `GET /internal/offload/{job_id}` — return the caller tenant's job status + ArrowBatch descriptor
 - `POST /internal/offload/{job_id}/cancel` — cancel the caller tenant's job
@@ -211,6 +211,26 @@ never submit a `tenant_id`. Grant only the scopes required by the caller:
 
 `offload:*` grants all three offload scopes. Revoked, expired, inactive-tenant,
 or unknown keys are refused; job lookups are filtered to the admitted tenant.
+
+Invoke binds the tenant's `operation_id` to the accepted request. A matching
+retry returns the original job. A changed request, or an older row whose
+inputs cannot establish a match, returns HTTP 409. Exact legacy retries use
+the saved input fields and preserve the existing job ID.
+
+The database commits the job before the service contacts Celery. Beat checks
+for unclaimed jobs every 30 seconds, taking up to 100 due rows per sweep. Each
+send leaves a one-minute retry window until a worker claims the row. A broker
+outage or a lost acknowledgment can delay or duplicate delivery. The worker
+must atomically claim the queued job before executing it, and R jobs go
+directly to the dedicated R queue. A worker interrupted after claiming leaves
+the job running for reconciliation because a provider may already have
+accepted the operation. The dispatch action only retries unclaimed jobs in
+this path. Extraction fan-out and older jobs on the broker retain their
+existing dispatch contract.
+
+Apply the dispatch migration before deploying the new workers. Update the
+default and R workers before the web process starts accepting jobs through the
+new path. Beat must run for unattended recovery.
 
 ### Reinforcement-learning machine-key admission
 

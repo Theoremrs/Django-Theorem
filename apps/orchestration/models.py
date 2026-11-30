@@ -34,6 +34,9 @@ class Job(models.Model):
     )
     status = models.CharField(max_length=32, choices=Status.choices, default=Status.QUEUED)
     celery_task_id = models.CharField(max_length=255, blank=True, default="")
+    request_digest = models.CharField(max_length=128, blank=True, default="")
+    # Null indicates a job created through an older or separate producer.
+    dispatch_after = models.DateTimeField(null=True, blank=True)
     input_payload_digest = models.CharField(max_length=128, blank=True, default="")
     output_schema_json = models.TextField(blank=True, default="")
     output_artifact_key = models.CharField(max_length=512, blank=True, default="")
@@ -50,6 +53,13 @@ class Job(models.Model):
     class Meta:
         db_table = "control_job"
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(
+                fields=["dispatch_after", "id"],
+                condition=models.Q(status="queued", dispatch_after__isnull=False),
+                name="control_job_dispatch_due_idx",
+            )
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=["tenant", "operation_id"],

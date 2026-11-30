@@ -283,6 +283,10 @@ COMPETENCE_SWEEP_INTERVAL_SECONDS = env.int(
     "COMPETENCE_SWEEP_INTERVAL_SECONDS", default=60 * 60
 )
 CELERY_BEAT_SCHEDULE = {
+    "offload-dispatch": {
+        "task": "apps.orchestration.tasks.sweep_offload_dispatch",
+        "schedule": 30.0,
+    },
     "document-extraction-sweep": {
         "task": "apps.extraction.document_tasks.sweep_document_jobs",
         "schedule": EXTRACTION_SWEEP_INTERVAL_SECONDS,
