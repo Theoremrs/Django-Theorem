@@ -5,7 +5,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from io import StringIO
 from uuid import uuid4
 
@@ -36,6 +36,12 @@ def synthetic_cut(conn, tenant, database, environment, revision, manifest, floor
             tenant_id text, database_id text, environment_id text, ref_name text,
             epoch bigint, revision bigint, manifest_digest bytea, coherent boolean, single_ref boolean
         ); CREATE VIEW storage_epoch_probe.offline_cut_v1 AS SELECT * FROM storage_epoch_probe.fixture""")
+    conn.execute("""CREATE FUNCTION storage_epoch_probe.lock_source_cut_v1(text,text,text)
+        RETURNS void LANGUAGE plpgsql VOLATILE AS $$
+          BEGIN PERFORM 1 FROM storage_epoch_probe.fixture
+          WHERE tenant_id=$1 AND database_id=$2 AND environment_id=$3 FOR UPDATE;
+          IF NOT FOUND THEN RAISE EXCEPTION 'fixture scope absent'; END IF; END
+        $$""")
     conn.execute("INSERT INTO storage_epoch_probe.fixture VALUES (%s,%s,%s,'main',%s,%s,%s,true,true)",
                  (str(tenant), database, str(environment), floor, revision, manifest))
 
@@ -119,6 +125,10 @@ def test_independent_epoch_survives_catalog_restore(tmp_path, monkeypatch):
         place.begin_move(target)
         monkeypatch.setenv("STORAGE_EPOCH_CATALOG_PROBE_DSN", second_url)
         b = request(restored, target, readers[1], 1)
+        monkeypatch.setenv("STORAGE_EPOCH_SOURCE_PROBE_DSN", second_url)
+        with pytest.raises(CommandError, match="active catalog destination"):
+            command("reserve", b)
+        monkeypatch.setenv("STORAGE_EPOCH_SOURCE_PROBE_DSN", first_url)
         # A writer's live shared grant must serialize with the new reservation.
         entered = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -128,7 +138,7 @@ def test_independent_epoch_survives_catalog_restore(tmp_path, monkeypatch):
                 def reserve():
                     with psycopg.connect(registry_url, autocommit=True, application_name="epoch_race") as r:
                         entered.set()
-                        return epoch.decide(r, restored, "reserve", b, lambda *_: None)
+                        return epoch.decide(r, restored, "reserve", b, lambda *_: None, lambda: nullcontext(old))
                 pending = pool.submit(reserve)
                 assert entered.wait(5)
                 deadline = time.monotonic() + 5
@@ -140,6 +150,9 @@ def test_independent_epoch_survives_catalog_restore(tmp_path, monkeypatch):
             assert pending.result(timeout=5) == 2
         assert grants(readers[0]) == [] and grants(readers[1]) == []
         assert json.loads(command("reserve", b))["epoch"] == 2
+        different = dict(b, expected_epoch=2, cut_revision=8, operation_id=str(uuid4()))
+        with pytest.raises(CommandError, match="outstanding reservation"):
+            command("reserve", different)
         next_grant = activate(b)
         with pytest.raises(CommandError, match="placement transition"):
             command("activate", next_grant)
@@ -156,3 +169,18 @@ def test_independent_epoch_survives_catalog_restore(tmp_path, monkeypatch):
         # A lost response to the older decision resolves without restoring its grant.
         assert json.loads(command("activate", acceptance))["epoch"] == 1
         assert grants(readers[0]) == []
+
+        # After the target has accepted another revision, a previous source
+        # backup can no longer be the basis for a lossless return move.
+        place.complete_move()
+        place.begin_move(source)
+        restored.execute("UPDATE storage_epoch_probe.fixture SET revision=8, manifest_digest=%s",
+                         (hashlib.sha256(b"accepted after the move").digest(),))
+        monkeypatch.setenv("STORAGE_EPOCH_CATALOG_PROBE_DSN", first_url)
+        monkeypatch.setenv("STORAGE_EPOCH_SOURCE_PROBE_DSN", second_url)
+        stale = request(old, source, readers[0], 2)
+        with pytest.raises(CommandError, match="recovery cut differs"):
+            command("reserve", stale)
+        assert grants(readers[1])[0][0] == 2
+        identity = {key: stale[key] for key in ("tenant_id", "database_id", "environment_id", "operation_id")}
+        assert json.loads(command("resolve", identity)) == {"status": "absent"}

@@ -79,7 +79,10 @@ class Command(BaseCommand):
                         if not evidence or hashlib.sha256(evidence).hexdigest() != obj["fence_evidence"]:
                             raise epochs.EpochError("source fencing record differs from its declared digest")
                     with transaction.atomic():
-                        epoch = epochs.decide(registry, catalog, action, obj, placement)
+                        epoch = epochs.decide(
+                            registry, catalog, action, obj, placement,
+                            lambda: connect("STORAGE_EPOCH_SOURCE_PROBE_DSN"),
+                        )
                     return json.dumps({"operation_id": obj["operation_id"], "action": action, "epoch": epoch})
         except (ValueError, OSError, TypeError, KeyError) as error:
             raise CommandError(str(error)) from error
