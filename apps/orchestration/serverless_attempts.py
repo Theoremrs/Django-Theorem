@@ -63,6 +63,7 @@ def fail_expired_workers() -> None:
     """Close broken Job executions without resolving their provider liability."""
     due = Job.objects.filter(
         status=Job.Status.RUNNING,
+        output_publication_after__isnull=True,
         scientific_attempt__placement=ScientificAttempt.Placement.SERVERLESS,
         scientific_attempt__provider_deadline__lte=Now(),
     )

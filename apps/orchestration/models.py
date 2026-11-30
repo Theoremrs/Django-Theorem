@@ -40,6 +40,11 @@ class Job(models.Model):
     input_payload_digest = models.CharField(max_length=128, blank=True, default="")
     output_schema_json = models.TextField(blank=True, default="")
     output_artifact_key = models.CharField(max_length=512, blank=True, default="")
+    output_publication = models.JSONField(null=True, blank=True)
+    output_publication_after = models.DateTimeField(null=True, blank=True)
+    output_artifact_version_id = models.CharField(max_length=1024, blank=True, default="")
+    output_artifact_byte_length = models.PositiveBigIntegerField(null=True, blank=True)
+    output_artifact_media_type = models.CharField(max_length=128, blank=True, default="")
     output_payload_digest = models.CharField(max_length=128, blank=True, default="")
     output_rows = models.IntegerField(null=True, blank=True)
     logs = models.TextField(blank=True, default="")
@@ -78,6 +83,11 @@ class Job(models.Model):
                 fields=["dispatch_after", "id"],
                 condition=models.Q(status="queued", dispatch_after__isnull=False),
                 name="control_job_dispatch_due_idx",
+            ),
+            models.Index(
+                fields=["output_publication_after", "id"],
+                condition=models.Q(status="running", output_publication_after__isnull=False),
+                name="control_job_publication_due",
             )
         ]
         constraints = [
