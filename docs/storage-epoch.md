@@ -26,6 +26,14 @@ A destination opens an independent READ COMMITTED registry transaction with its 
 
 Registry grant publication does not commit a catalog mutation or a route change. Restoring the registry itself is an authority recovery operation. Keep writers offline and re-establish a monotonic floor before admitting writes after registry loss or rewind.
 
+## Recover the registry itself
+
+Retain the latest accepted registry decision for each scope in protected operator storage outside both backups. Keep its original request, action and accepted epoch together. Resolve ambiguous replies while the independent registry is still available and update that record after each accepted transition. The record needs an independently protected source of ordering and freshness. A receipt extracted from the restored database only proves what that backup remembers.
+
+Restore into an offline registry database with runtime connections blocked. Load the protected record as JSON with the three fields `action`, `epoch` and `request`, and run `manage.py storage_epoch verify-restore --request recovery.json`. The operator command takes the ordinary registry scope lock and reads the exact receipt, current epoch, active or reserved status, destination identity and cut. It refuses a mismatch. Verification is read-only and leaves runtime connections blocked. Verify catalog durability and the current fence evidence independently before provisioning a destination and admitting service. Keep superseded credentials and endpoints fenced.
+
+An older backup can again report an older active grant to its original role. Keep access to that backup isolated even when its TLS endpoint and PostgreSQL identity look correct. If the latest protected record or a matching registry backup is unavailable, keep writes offline. The ordinary reserve and activate commands do not reconstruct missing decisions or authorize discarding a previous epoch.
+
 ## Executed fixture
 
-`tests/test_storage_epoch.py` creates fresh, random databases on two loopback TLS PostgreSQL clusters. Set `EPOCH_TEST_REGISTRY_ADMIN`, `EPOCH_TEST_CATALOG_ADMIN`, `EPOCH_TEST_FIRST_RUNTIME` and `EPOCH_TEST_SECOND_RUNTIME` to their operator/runtime DSNs to run it. The test uses a synthetic catalog implementing the documented probe view, exercises the Django commands, observes an actual contended advisory lock, and checks rejection of the old destination after adoption.
+`tests/test_storage_epoch.py` creates fresh, random databases on two loopback TLS PostgreSQL clusters. Set `EPOCH_TEST_REGISTRY_ADMIN`, `EPOCH_TEST_CATALOG_ADMIN`, `EPOCH_TEST_FIRST_RUNTIME` and `EPOCH_TEST_SECOND_RUNTIME` to their operator/runtime DSNs to run it. The test uses a synthetic catalog implementing the documented probe view, exercises the Django commands, observes an actual contended advisory lock, and checks rejection of the old destination after adoption. PostgreSQL's `pg_dump` and `pg_restore` make and restore two real registry backups. The probe compares the old and current restores with the same separately retained latest decision and observes their claims through dedicated read-only sessions while runtime writers stay offline.

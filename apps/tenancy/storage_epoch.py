@@ -108,6 +108,11 @@ def _scope_lock(registry, scope):
     )
 
 
+def _request_digest(action, obj):
+    return hashlib.sha256(json.dumps([action, obj], ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode()).digest()
+
+
 def _destination(registry, obj):
     role = obj["runtime_role"]
     flags = registry.execute(
@@ -193,8 +198,7 @@ def decide(registry, catalog, action, obj, authorize_placement, open_source):
         registry.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         params = scope.params()
         _scope_lock(registry, scope)
-        digest = hashlib.sha256(json.dumps([action, obj], ensure_ascii=False, sort_keys=True,
-                                           separators=(",", ":")).encode()).digest()
+        digest = _request_digest(action, obj)
         operation = _uuid(obj["operation_id"])
         old = registry.execute(
             """SELECT payload_hash,epoch FROM storage_epoch.receipt
@@ -265,3 +269,47 @@ def resolve(registry, obj):
     if row is None:
         return {"status": "absent"}
     return {"status": "accepted", "action": row[0], "epoch": row[1], "request_digest": row[2]}
+
+
+def verify_restore(registry, evidence):
+    """Compare an offline registry with the latest independently retained decision."""
+    if not isinstance(evidence, dict) or set(evidence) != {"action", "epoch", "request"}:
+        raise EpochError("invalid registry recovery evidence fields")
+    action = evidence["action"]
+    obj = evidence["request"]
+    scope = validate_request(action, obj)
+    epoch = _bigint(evidence["epoch"])
+    active = action == "activate"
+    decided_epoch = _bigint(obj["expected_epoch"] + (0 if active else 1))
+    if not epoch or epoch != decided_epoch:
+        raise EpochError("recovery evidence epoch differs from the original decision")
+    operation = _uuid(obj["operation_id"])
+    expected = (
+        epoch, _uuid(obj["instance_id"]), _uuid(obj["reserve_id"]) if active else operation,
+        active, obj["cut_ref_name"], obj["cut_revision"],
+        bytes.fromhex(obj["cut_manifest"]) if obj["cut_manifest"] else None,
+        _uuid(obj["store_id"]), obj["catalog_binding"], obj["runtime_role"],
+        action, epoch, _request_digest(action, obj),
+        bytes.fromhex(obj["fence_evidence"]) if active else None,
+    )
+    with registry.transaction():
+        registry.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+        registry.execute(
+            "SELECT pg_advisory_xact_lock_shared(storage_epoch.scope_lock(%s,%s,%s))",
+            scope.params(),
+        )
+        row = registry.execute(
+            """SELECT a.epoch,a.instance_id,a.reserve_id,a.active,a.cut_ref_name,a.cut_revision,
+                      a.cut_manifest,d.store_id,d.catalog_binding,d.runtime_role::text,
+                      r.action,r.epoch,r.payload_hash,r.fence_evidence
+                 FROM storage_epoch.adoption a
+                 JOIN storage_epoch.destination d USING (instance_id)
+                 JOIN storage_epoch.receipt r
+                   ON (r.tenant_id,r.database_id,r.environment_id,r.instance_id) =
+                      (a.tenant_id,a.database_id,a.environment_id,a.instance_id)
+                WHERE (a.tenant_id,a.database_id,a.environment_id,r.operation_id) = (%s,%s,%s,%s)""",
+            (*scope.params(), operation),
+        ).fetchone()
+    if row != expected:
+        raise EpochError("restored registry does not match the latest protected decision")
+    return {"status": "verified_offline_registry_state", "operation_id": str(operation), "epoch": epoch}
