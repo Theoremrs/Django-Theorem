@@ -282,17 +282,27 @@ def test_real_broker_restarts_a_pre_attempt_serverless_job_and_preserves_unknown
         assert received == [] and debit() == 0
         assert scientific.reserved_usd(tenant.id) == Decimal("0.012000")
 
+        initial_task_id = Job.objects.get(pk=job_id).celery_task_id
         original_broker = broker.info("server")["run_id"]
         _docker("restart", "--time", "1", broker_container)
         _until("the restarted Valkey process", broker.ping)
         assert broker.info("server")["run_id"] != original_broker
         worker("recovery-worker")
-        replay = admit(request)
-        assert replay["job_id"] == job_id and replay["reused"] and replay["status"] == "queued"
+        # Postpone replay admission until after Beat recovers the job so Beat's
+        # sweep_offload_dispatch is unambiguously proved as the recovery producer.
         spawn("beat", "-m", "celery", "-A", "theorem_control", "beat", "-l", "INFO",
               "--schedule", str(tmp_path / "beat-schedule"), "--pidfile", str(tmp_path / "beat.pid"))
         _until("Beat recovery of the original Job", lambda: state(job_id)["status"] == "succeeded", seconds=110)
         assert "Sending due task offload-dispatch" in (tmp_path / "beat.log").read_text()
+        recovery_log = (tmp_path / "recovery-worker.log").read_text()
+        recovered_task_id = Job.objects.get(pk=job_id).celery_task_id
+        assert recovered_task_id != initial_task_id
+        assert f"sweep_offload_dispatch recovered job={job_id}" in recovery_log
+        assert f"Task {DISPATCH_TASK}[{recovered_task_id}] succeeded" in recovery_log
+        replay = admit(request)
+        assert replay["job_id"] == job_id and replay["reused"] and replay["status"] == "succeeded"
+        changed = {**request, "params": {**request["params"], "budget": {"max_usd": 2.0}}}
+        assert http.post(f"{api}/invoke", headers=auth, json=changed).status_code == 409
         accepted = state(job_id)
         download = accepted["output"]["download_url"]
         _check_storage_url(download, settings.ARTIFACT_S3_ENDPOINT_URL)

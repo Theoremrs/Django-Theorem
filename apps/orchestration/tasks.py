@@ -63,6 +63,8 @@ logger = logging.getLogger(__name__)
 TASK_VERSION = "0.2.0"
 STUB_TASK_VERSION = "0.1.0-stub"
 RENV_LOCKFILE_STUB = "renv.lock:stub"
+SERVERLESS_SUCCESS_STATUS = RunpodServerlessClient.SUCCESS
+SERVERLESS_FAILURE_STATUSES = RunpodServerlessClient.FAILURE_STATUSES
 
 
 def renv_code_ref() -> str:
@@ -165,7 +167,12 @@ def sweep_offload_dispatch() -> int:
             :DISPATCH_BATCH_SIZE
         ]
     )
-    return sum(publish_offload(job_id, operation) for job_id, operation in pending)
+    published = 0
+    for job_id, operation in pending:
+        if publish_offload(job_id, operation):
+            published += 1
+            logger.info("sweep_offload_dispatch recovered job=%s", job_id)
+    return published
 
 
 @shared_task(name="apps.orchestration.tasks.run_offload_python")
@@ -633,6 +640,71 @@ def _run_runpod_offload(job_id: str, *, dispatch_task_id: str | None = None) -> 
     return complete()
 
 
+def _reconcile_serverless_attempt(attempt, client: RunpodServerlessClient) -> bool:
+    """Observe a persisted Serverless job ID, settle cost once, and recover any terminal outcome."""
+    from apps.orchestration.models import Job
+
+    try:
+        state = client.status(attempt.provider_id)
+    except RunpodApiError:
+        logger.warning("Serverless status unavailable for scientific attempt %s", attempt.id)
+        return False
+
+    status = state.get("status")
+    terminal_success = status == SERVERLESS_SUCCESS_STATUS
+    terminal_failure = isinstance(status, str) and status in SERVERLESS_FAILURE_STATUSES
+    if not terminal_success and not terminal_failure:
+        return False
+
+    job = Job.objects.get(pk=attempt.job_id)
+    complete = None
+    if terminal_success and job.status == Job.Status.RUNNING and job.tenant_id is not None:
+        try:
+            store = ArtifactStore.from_settings()
+        except ArtifactConfigurationError:
+            logger.warning("Artifact store unavailable while recovering scientific attempt %s", attempt.id)
+        else:
+            if job.output_publication is not None:
+                complete = partial(_complete_runpod, job, store, **job.output_publication)
+            else:
+                output_artifact_key = (
+                    str(job.kwargs_json.get("output_artifact_key") or "")
+                    or store.output_key(
+                        job.tenant_id, job.operation_id, extension=scientific.OUTPUT_EXTENSION,
+                    )
+                )
+                complete = partial(
+                    _complete_runpod,
+                    job,
+                    store,
+                    output_artifact_key,
+                    state,
+                    is_scientific=True,
+                    remote_id=attempt.provider_id,
+                    engine="runpod-serverless",
+                    image_digest=_runpod_image_digest(job.operation),
+                )
+                if settings.ARTIFACT_IMMUTABLE_OFFLOAD_RESULTS:
+                    complete(record_only=True)
+
+    settled = serverless_attempts.observe(attempt, state)
+
+    if complete is not None:
+        complete()
+    elif terminal_failure and job.status == Job.Status.RUNNING and job.output_publication_after is None:
+        _complete_runpod(
+            job,
+            None,
+            "",
+            state,
+            is_scientific=True,
+            remote_id=attempt.provider_id,
+            engine="runpod-serverless",
+            image_digest=_runpod_image_digest(job.operation),
+        )
+    return settled
+
+
 @shared_task(name="apps.orchestration.tasks.sweep_scientific_serverless")
 def sweep_scientific_serverless() -> int:
     """Poll acknowledged Jobs using the endpoint and ID stored before worker loss."""
@@ -648,7 +720,7 @@ def sweep_scientific_serverless() -> int:
         except RunpodConfigurationError:
             logger.warning("Serverless recovery unavailable for scientific attempt %s", attempt.id)
             break
-        reconciled += _record_serverless_status(attempt, client)
+        reconciled += _reconcile_serverless_attempt(attempt, client)
     serverless_attempts.fail_expired_workers()
     return reconciled
 
@@ -861,6 +933,15 @@ def _complete_runpod(
             ):
                 return {**publication, "output_payload_digest": current.output_payload_digest}
             return {"status": "conflict", "error": "job already published a different result"}
+        if current.status == Job.Status.SUCCEEDED:
+            if (
+                payload_digest
+                and payload_digest == current.output_payload_digest
+                and (rows is None or rows == current.output_rows)
+                and (not schema_json or schema_json == current.output_schema_json)
+            ):
+                return {**publication, "output_payload_digest": current.output_payload_digest}
+            return {"status": "conflict", "error": "job already published a different result"}
         if current.output_publication and current.output_publication != intent:
             return {"status": "conflict", "error": "job already has a pending result"}
         if current.status == Job.Status.FAILED:
@@ -1005,7 +1086,11 @@ def sweep_offload_publications() -> int:
     from apps.orchestration.models import Job
 
     now = dj_timezone.now()
-    due = Job.objects.filter(status=Job.Status.RUNNING, output_publication_after__lte=now)
+    due = Job.objects.filter(
+        status=Job.Status.RUNNING,
+        output_publication__isnull=False,
+        output_publication_after__lte=now,
+    )
     jobs = list(due.order_by("output_publication_after", "id")[:DISPATCH_BATCH_SIZE])
     if not jobs:
         return 0

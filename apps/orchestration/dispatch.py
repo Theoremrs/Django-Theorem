@@ -51,6 +51,7 @@ def publish_offload(job_id: UUID, operation: str) -> bool:
         # it again because the actual worker claims the durable Job once.
         logger.warning("offload dispatch deferred for job %s", job_id)
         return False
+    logger.info("offload dispatch published job=%s task_id=%s queue=%s", job_id, task_id, queue)
     return True
 
 
