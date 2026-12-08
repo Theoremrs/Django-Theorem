@@ -1,0 +1,118 @@
+"""HG-A38 — Pinned OpenEvolve (0.4.1) structural adapter, no-op/replace/remove mutations,
+checkpoint/restart, and strictly env-gated live OpenEvolve execution.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+import pytest
+
+from apps.harness_generations.contract import OPENEVOLVE_PIN
+from apps.harness_generations.openevolve_adapter import (
+    LiveOptimizerUnavailableError,
+    OpenEvolveCheckpoint,
+    StructuralMutationOp,
+    run_live_openevolve,
+    run_sandbox_mutation_trial,
+    verify_immutable_regions_preserved,
+    verify_installed_openevolve_pin,
+)
+
+BASE_COMPONENT_SOURCE = """
+def immutable_guard(items):
+    return [x for x in items if x is not None]
+
+def select_context(items):
+    items = immutable_guard(items)
+    # EVOLVE-BLOCK-START
+    # Deliberately inefficient duplicate pass over items
+    out = []
+    for x in items:
+        if x not in out:
+            out.append(x)
+    return out
+    # EVOLVE-BLOCK-END
+""".strip()
+
+PROTECTED_EVALUATOR = """
+def evaluate(cand_mod):
+    data = ["a", "b", "a", "c", None, "b"]
+    res = cand_mod.select_context(data)
+    if res is None:
+        return {"score": 0.0, "metrics": {"valid": False}}
+    correct = list(res) == ["a", "b", "c"]
+    return {"score": 1.0 if correct else 0.0, "metrics": {"valid": correct, "len": len(res)}}
+""".strip()
+
+
+def test_hg_a38_structural_adapter_noop_replace_remove_and_checkpoint_restart(tmp_path: Path):
+    ckpt_path = tmp_path / "openevolve_checkpoint.json"
+    mutations = [
+        (StructuralMutationOp.NO_OP, ""),
+        (StructuralMutationOp.REPLACE, "    return list(dict.fromkeys(items))"),
+        (StructuralMutationOp.REMOVE, ""),
+    ]
+
+    candidates, ckpt = run_sandbox_mutation_trial(
+        experiment_id="exp-a38-adapter",
+        base_source=BASE_COMPONENT_SOURCE,
+        evaluator_source=PROTECTED_EVALUATOR,
+        holdout_payload={"secret_eval": True},
+        mutations=mutations,
+        checkpoint_path=ckpt_path,
+    )
+
+    assert len(candidates) == 3
+    assert all(verify_immutable_regions_preserved(BASE_COMPONENT_SOURCE, c.source) for c in candidates)
+    # no-op and replace produce valid outputs; remove produces None -> score 0.0
+    assert candidates[0].evaluation is not None and candidates[0].evaluation.score == 1.0
+    assert candidates[1].evaluation is not None and candidates[1].evaluation.score == 1.0
+    assert candidates[2].evaluation is not None and candidates[2].evaluation.score == 0.0
+    assert ckpt.optimizer_pin == OPENEVOLVE_PIN
+    assert all(entry["auto_activated"] is False for entry in ckpt.candidates)
+
+    # Restart from checkpoint appends next generation without losing prior population archive!
+    reloaded = OpenEvolveCheckpoint.load(ckpt_path)
+    assert reloaded.generation == 1
+    assert len(reloaded.candidates) == 3
+
+    _, ckpt2 = run_sandbox_mutation_trial(
+        experiment_id="exp-a38-adapter",
+        base_source=BASE_COMPONENT_SOURCE,
+        evaluator_source=PROTECTED_EVALUATOR,
+        holdout_payload={"secret_eval": True},
+        mutations=[(StructuralMutationOp.NO_OP, "")],
+        checkpoint_path=ckpt_path,
+    )
+    assert ckpt2.generation == 2
+    assert len(ckpt2.candidates) == 4
+
+
+def test_hg_a38_live_openevolve_gate():
+    """Live optimizer gate — NEVER substitutes a fixture generator for actual openevolve==0.4.1."""
+    if os.environ.get("THEOREM_RUN_LIVE_OPENEVOLVE") != "1":
+        pytest.skip(
+            "Live OpenEvolve (openevolve==0.4.1) gate requires THEOREM_RUN_LIVE_OPENEVOLVE=1, "
+            "pinned openevolve==0.4.1 installed, and authorized proposer LLM credentials."
+        )
+    try:
+        version = verify_installed_openevolve_pin()
+    except LiveOptimizerUnavailableError as exc:
+        pytest.fail(str(exc))
+    assert version == "0.4.1"
+    cfg = os.environ.get("THEOREM_OPENEVOLVE_CONFIG_PATH")
+    if not cfg:
+        pytest.skip("THEOREM_OPENEVOLVE_CONFIG_PATH must point to an authorized OpenEvolve config")
+    res = asyncio.run(
+        run_live_openevolve(
+            initial_program_path=Path(os.environ["THEOREM_OPENEVOLVE_PROGRAM_PATH"]),
+            evaluator_path=Path(os.environ["THEOREM_OPENEVOLVE_EVALUATOR_PATH"]),
+            config_path=Path(cfg),
+            iterations=int(os.environ.get("THEOREM_OPENEVOLVE_ITERATIONS", "2")),
+        )
+    )
+    assert res["optimizer_pin"] == OPENEVOLVE_PIN
+    assert res["auto_activated"] is False

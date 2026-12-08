@@ -39,6 +39,7 @@ INSTALLED_APPS = [
     "apps.layout",
     "apps.rendering",
     "apps.extraction",
+    "apps.harness_generations",
     "theorem_control.rl",
 ]
 

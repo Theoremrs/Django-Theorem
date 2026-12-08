@@ -34,6 +34,10 @@ RL_TRAIN_SCOPE = "rl:train"
 RL_READ_SCOPE = "rl:read"
 RL_CANCEL_SCOPE = "rl:cancel"
 RL_WILDCARD_SCOPE = "rl:*"
+EVOLUTION_SUBMIT_SCOPE = "evolution:submit"
+EVOLUTION_READ_SCOPE = "evolution:read"
+EVOLUTION_CANCEL_SCOPE = "evolution:cancel"
+EVOLUTION_WILDCARD_SCOPE = "evolution:*"
 BILLING_READ_SCOPE = "billing:read"
 
 
