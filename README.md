@@ -82,6 +82,10 @@ preflight as the Fly R worker before starting Celery.
 | `WORKOS_OWNER_TENANT_SLUG` | Tenant the sync waits on until `bind_workos_owner` binds it (default `Travis-Gilbert`; empty turns the wait off) |
 | `FRONT_VALKEY_URL` | The Valkey the Rust front reads the control mapping from (separate from `VALKEY_URL`). Empty → in-memory, tests only |
 | `CONTROL_MAPPING_REWARM_INTERVAL_SECONDS` | Beat interval that rewrites the control mapping from Postgres (default 600) |
+| `GUEST_ENABLED` | Turns guest workspaces on. Default off; see [docs/guests.md](docs/guests.md) |
+| `GUEST_TENANT_SLUG` | The dedicated guest tenant (`manage.py create_guest_tenant`) |
+| `GUEST_BUDGET_USD` | Budget per guest. Default `10` (set by Travis, 2026-12-08) |
+| `GUEST_RUN_HOLD_USD`, `GUEST_GLOBAL_DAILY_USD`, `GUEST_MAX_CONCURRENT_RUNS`, `GUEST_TTL_HOURS`, `GUEST_MAX_NEW_WORKSPACES_PER_DAY`, `GUEST_CLAIM_CONTINUATION_SECONDS` | Guest limits. No defaults: any missing one refuses every guest request and is named in the refusal |
 | `STRIPE_API_KEY` | Stripe (billing; stub-tolerant) |
 | `STRIPE_WEBHOOK_SECRET` | Stripe webhooks |
 | `OFFLOAD_EXECUTION_MODE` | `stub` for local/tests; `runpod` for the production Python worker |

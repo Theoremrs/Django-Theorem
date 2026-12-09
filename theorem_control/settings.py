@@ -31,6 +31,7 @@ INSTALLED_APPS = [
     "apps.tenancy",
     "apps.identity",
     "apps.billing",
+    "apps.guests",
     "apps.keys",
     "apps.orchestration",
     "apps.competence",
@@ -282,6 +283,23 @@ COMPETENCE_SWEEP_BATCH_SIZE = env.int("COMPETENCE_SWEEP_BATCH_SIZE", default=100
 COMPETENCE_SWEEP_INTERVAL_SECONDS = env.int(
     "COMPETENCE_SWEEP_INTERVAL_SECONDS", default=60 * 60
 )
+# Guests (apps.guests). Anonymous visitors who choose to start work get a
+# workspace in one dedicated guest tenant, with a budget held before each run.
+# Off until GUEST_ENABLED is set and every limit below is configured; a missing
+# limit refuses every guest request and names the setting. GUEST_BUDGET_USD
+# is $10 per guest, set by Travis on 2026-12-08 and funded by the existing
+# OpenRouter key. The other limits have no approved value, so none is assumed.
+GUEST_ENABLED = env.bool("GUEST_ENABLED", default=False)
+GUEST_TENANT_SLUG = env("GUEST_TENANT_SLUG", default="")
+GUEST_BUDGET_USD = env("GUEST_BUDGET_USD", default="10")
+GUEST_RUN_HOLD_USD = env("GUEST_RUN_HOLD_USD", default="")
+GUEST_GLOBAL_DAILY_USD = env("GUEST_GLOBAL_DAILY_USD", default="")
+GUEST_MAX_CONCURRENT_RUNS = env("GUEST_MAX_CONCURRENT_RUNS", default="")
+GUEST_TTL_HOURS = env("GUEST_TTL_HOURS", default="")
+GUEST_MAX_NEW_WORKSPACES_PER_DAY = env("GUEST_MAX_NEW_WORKSPACES_PER_DAY", default="")
+GUEST_CLAIM_CONTINUATION_SECONDS = env("GUEST_CLAIM_CONTINUATION_SECONDS", default="")
+GUEST_EXPIRY_SWEEP_INTERVAL_SECONDS = env.int("GUEST_EXPIRY_SWEEP_INTERVAL_SECONDS", default=15 * 60)
+
 CELERY_BEAT_SCHEDULE = {
     "document-extraction-sweep": {
         "task": "apps.extraction.document_tasks.sweep_document_jobs",
@@ -306,6 +324,10 @@ CELERY_BEAT_SCHEDULE = {
     "control-mapping-rewarm": {
         "task": "apps.identity.tasks.rewarm_control_mapping",
         "schedule": CONTROL_MAPPING_REWARM_INTERVAL_SECONDS,
+    },
+    "guest-workspace-expiry": {
+        "task": "apps.guests.tasks.expire_guest_workspaces",
+        "schedule": GUEST_EXPIRY_SWEEP_INTERVAL_SECONDS,
     },
 }
 # R queue note: workers consuming `offload.r` must pin R + renv; agent name is "R".
