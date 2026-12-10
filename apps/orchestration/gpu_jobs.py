@@ -441,6 +441,11 @@ def _check_cuda_qualification(req: GpuRequirement, ev: DriverQualificationEviden
     return failures
 
 
+def _has_graphics_driver_capability(caps: tuple[str, ...]) -> bool:
+    lowered = {c.lower() for c in caps}
+    return "graphics" in lowered or "all" in lowered
+
+
 def _check_vulkan_qualification(req: GpuRequirement, ev: DriverQualificationEvidence) -> list[str]:
     failures: list[str] = []
     if not ev.vulkan_icd_paths:
@@ -449,7 +454,7 @@ def _check_vulkan_qualification(req: GpuRequirement, ev: DriverQualificationEvid
         failures.append("vulkan: no Vulkan physical device reported")
     if req.forbid_software_fallback and (not ev.vulkan_is_hardware or _contains_software_marker(ev.vulkan_device_name)):
         failures.append(f"vulkan: software rasterizer or non-hardware device {ev.vulkan_device_name!r} rejected")
-    if "graphics" not in {c.lower() for c in ev.driver_capabilities_env} and "all" not in {c.lower() for c in ev.driver_capabilities_env}:
+    if not _has_graphics_driver_capability(ev.driver_capabilities_env):
         failures.append("vulkan: NVIDIA_DRIVER_CAPABILITIES lacks graphics")
     return failures
 
@@ -472,13 +477,11 @@ def _check_blender_qualification(
     failures: list[str] = []
     if not ev.blender_version:
         failures.append(f"{api.value}: Blender runtime version not verified")
-    if api == GpuApiCapability.BLENDER_CYCLES:
-        device = (ev.blender_cycles_device or "").upper()
-        if device not in ("CUDA", "OPTIX"):
-            failures.append(f"blender_cycles: hardware CUDA/OPTIX device required, got {ev.blender_cycles_device!r}")
-    elif api == GpuApiCapability.BLENDER_EEVEE and not ev.blender_eevee_egl_ok:
+    if api == GpuApiCapability.BLENDER_CYCLES and (ev.blender_cycles_device or "").upper() not in ("CUDA", "OPTIX"):
+        failures.append(f"blender_cycles: hardware CUDA/OPTIX device required, got {ev.blender_cycles_device!r}")
+    if api == GpuApiCapability.BLENDER_EEVEE and not ev.blender_eevee_egl_ok:
         failures.append("blender_eevee: headless EGL/hardware graphics qualification failed")
-    if req.needs_graphics_driver and "graphics" not in {c.lower() for c in ev.driver_capabilities_env} and "all" not in {c.lower() for c in ev.driver_capabilities_env}:
+    if req.needs_graphics_driver and not _has_graphics_driver_capability(ev.driver_capabilities_env):
         failures.append(f"{api.value}: NVIDIA_DRIVER_CAPABILITIES lacks graphics")
     return failures
 
@@ -860,17 +863,7 @@ class AdmittedBoundedJob:
     effective_cost_cap_usd: Decimal
 
 
-def authorize_bounded_job(
-    spec: BoundedGpuJobSpec,
-    *,
-    now: datetime,
-    operator_max_job_usd: Decimal = Decimal("5.00"),
-    operator_monthly_remaining_usd: Decimal = Decimal("50.00"),
-    presign_seconds: int | None = None,
-    request_timeout_seconds: float = 30.0,
-) -> AdmittedBoundedJob:
-    """Pure default-deny admission gate. Refuses before any provider I/O."""
-    utc_now = _require_utc(now, "now")
+def _check_approval_grant(spec: BoundedGpuJobSpec, utc_now: datetime) -> ApprovalGrant:
     perm = spec.permission
     if perm.read_only:
         raise AdmissionDeniedError(
@@ -892,8 +885,18 @@ def authorize_bounded_job(
             "lane_not_approved",
             f"Approval {approval.approval_id} does not permit lane {spec.gpu.lane.value}",
         )
-    if perm.declared_provider_scopes is not None:
-        missing = sorted(spec.gpu.required_provider_scopes - perm.declared_provider_scopes)
+    return approval
+
+
+def _check_budget_and_scopes(
+    spec: BoundedGpuJobSpec,
+    approval: ApprovalGrant,
+    *,
+    operator_max_job_usd: Decimal,
+    operator_monthly_remaining_usd: Decimal,
+) -> Decimal:
+    if spec.permission.declared_provider_scopes is not None:
+        missing = sorted(spec.gpu.required_provider_scopes - spec.permission.declared_provider_scopes)
         if missing:
             raise AdmissionDeniedError(
                 "missing_provider_scope",
@@ -911,6 +914,27 @@ def authorize_bounded_job(
         raise BudgetExceeded(
             f"estimated max cost ${spec.cost.estimated_max_usd:.6f} exceeds bounded cap ${effective_cap:.6f}"
         )
+    return effective_cap
+
+
+def authorize_bounded_job(
+    spec: BoundedGpuJobSpec,
+    *,
+    now: datetime,
+    operator_max_job_usd: Decimal = Decimal("5.00"),
+    operator_monthly_remaining_usd: Decimal = Decimal("50.00"),
+    presign_seconds: int | None = None,
+    request_timeout_seconds: float = 30.0,
+) -> AdmittedBoundedJob:
+    """Pure default-deny admission gate. Refuses before any provider I/O."""
+    utc_now = _require_utc(now, "now")
+    approval = _check_approval_grant(spec, utc_now)
+    effective_cap = _check_budget_and_scopes(
+        spec,
+        approval,
+        operator_max_job_usd=operator_max_job_usd,
+        operator_monthly_remaining_usd=operator_monthly_remaining_usd,
+    )
     if presign_seconds is not None:
         spec.deadline.validate_transfer_lifetime(
             presign_seconds=presign_seconds,
@@ -1360,24 +1384,62 @@ class BoundedGpuJobAdapter:
                 return "deadline_exceeded", seen, f"Pod {pod_id} exceeded bounded deadline"
             self._sleep(self.poll_interval_seconds)
 
-    def _execute_pod(
+    def _finalize_with_qualification(
         self,
         admitted: AdmittedBoundedJob,
         *,
-        canceled: Callable[[], bool] | None,
-        verify_pod_delete_get: bool,
-        pod_outcome_loader: Callable[[str, Mapping[str, Any]], Mapping[str, Any] | None] | None,
-        on_provider_id: Callable[[str], None] | None,
+        provider_id: str,
+        release: ObservedRelease,
+        cost_usd: Decimal | None,
+        cost_source: Literal["observed", "unsettled", "zero_not_allocated"],
+        outputs: tuple[OutputRef, ...],
+        logs: tuple[LogRef, ...],
+        qual_raw: Any,
     ) -> BoundedGpuJobReceipt:
-        if self.pod_client is None:
-            raise ValueError("BoundedGpuJobAdapter requires pod_client for interactive_gpu_pod")
-        payload = build_pod_create_payload(admitted)
-        started = self._clock()
+        verdict = (
+            qualify_gpu_evidence(admitted.spec.gpu, DriverQualificationEvidence.from_mapping(qual_raw))
+            if isinstance(qual_raw, Mapping)
+            else None
+        )
+        if verdict is not None and not verdict.qualified:
+            return self._make_receipt(
+                admitted,
+                state="failed",
+                provider_id=provider_id,
+                cost_source=cost_source,
+                cost_observed_usd=cost_usd,
+                error_code="gpu_qualification_failed",
+                error="; ".join(verdict.failed_checks),
+                qualification=verdict,
+                outputs=outputs,
+                logs=logs,
+                release=release,
+            )
+        return self._make_receipt(
+            admitted,
+            state="succeeded",
+            provider_id=provider_id,
+            cost_source=cost_source,
+            cost_observed_usd=cost_usd,
+            qualification=verdict,
+            outputs=outputs,
+            logs=logs,
+            release=release,
+        )
+
+    def _create_pod_or_receipt(
+        self,
+        admitted: AdmittedBoundedJob,
+        *,
+        on_provider_id: Callable[[str], None] | None,
+    ) -> tuple[str | None, BoundedGpuJobReceipt | None]:
+        assert self.pod_client is not None
         try:
-            created = self.pod_client.create(payload)
+            created = self.pod_client.create(build_pod_create_payload(admitted))
+            return created.pod_id, None
         except RunpodPodApiError as exc:
             if exc.is_pre_allocation_refusal:
-                return self._make_receipt(
+                return None, self._make_receipt(
                     admitted,
                     state="failed",
                     cost_source="zero_not_allocated",
@@ -1392,9 +1454,24 @@ class BoundedGpuJobAdapter:
                         detail=exc.detail or str(exc),
                     ),
                 )
-            return self._reconcile_lost_pod_create(admitted, on_provider_id=on_provider_id)
+            return None, self._reconcile_lost_pod_create(admitted, on_provider_id=on_provider_id)
 
-        pod_id = created.pod_id
+    def _execute_pod(
+        self,
+        admitted: AdmittedBoundedJob,
+        *,
+        canceled: Callable[[], bool] | None,
+        verify_pod_delete_get: bool,
+        pod_outcome_loader: Callable[[str, Mapping[str, Any]], Mapping[str, Any] | None] | None,
+        on_provider_id: Callable[[str], None] | None,
+    ) -> BoundedGpuJobReceipt:
+        if self.pod_client is None:
+            raise ValueError("BoundedGpuJobAdapter requires pod_client for interactive_gpu_pod")
+        started = self._clock()
+        pod_id, early_receipt = self._create_pod_or_receipt(admitted, on_provider_id=on_provider_id)
+        if early_receipt is not None or pod_id is None:
+            assert early_receipt is not None
+            return early_receipt
         if on_provider_id is not None:
             on_provider_id(pod_id)
         logs = (LogRef(source="runpod_pod_logs", ref=self.pod_client.logs_url(pod_id)),)
@@ -1437,8 +1514,7 @@ class BoundedGpuJobAdapter:
         logs: tuple[LogRef, ...],
         pod_outcome_loader: Callable[[str, Mapping[str, Any]], Mapping[str, Any] | None] | None,
     ) -> BoundedGpuJobReceipt:
-        status = str(seen.get("status") or "").upper()
-        if status == "ERROR":
+        if str(seen.get("status") or "").upper() == "ERROR":
             return self._make_receipt(
                 admitted, state="failed", provider_id=pod_id, cost_source=cost_source,
                 cost_observed_usd=cost_usd, error_code="pod_runtime_error",
@@ -1454,21 +1530,9 @@ class BoundedGpuJobAdapter:
             )
         outputs = _parse_outputs(outcome.get("outputs")) if isinstance(outcome, Mapping) else ()
         qual_raw = outcome.get("qualification") if isinstance(outcome, Mapping) else None
-        verdict = (
-            qualify_gpu_evidence(admitted.spec.gpu, DriverQualificationEvidence.from_mapping(qual_raw))
-            if isinstance(qual_raw, Mapping)
-            else None
-        )
-        if verdict is not None and not verdict.qualified:
-            return self._make_receipt(
-                admitted, state="failed", provider_id=pod_id, cost_source=cost_source,
-                cost_observed_usd=cost_usd, error_code="gpu_qualification_failed",
-                error="; ".join(verdict.failed_checks), qualification=verdict,
-                outputs=outputs, logs=logs, release=release,
-            )
-        return self._make_receipt(
-            admitted, state="succeeded", provider_id=pod_id, cost_source=cost_source,
-            cost_observed_usd=cost_usd, qualification=verdict, outputs=outputs, logs=logs, release=release,
+        return self._finalize_with_qualification(
+            admitted, provider_id=pod_id, release=release, cost_usd=cost_usd,
+            cost_source=cost_source, outputs=outputs, logs=logs, qual_raw=qual_raw,
         )
 
     def _check_serverless_scaling(self, admitted: AdmittedBoundedJob) -> BoundedGpuJobReceipt | None:
@@ -1651,6 +1715,17 @@ class BoundedGpuJobAdapter:
                 )
             self._sleep(self.poll_interval_seconds)
 
+    def _serverless_worker_logs(self, endpoint_id: str, state: Mapping[str, Any]) -> tuple[LogRef, ...]:
+        worker_id = state.get("workerId")
+        if isinstance(worker_id, str) and worker_id and self.pod_client is not None:
+            return (
+                LogRef(
+                    source="runpod_serverless_worker_logs",
+                    ref=self.pod_client.serverless_worker_logs_url(endpoint_id, worker_id),
+                ),
+            )
+        return ()
+
     def _finalize_serverless_terminal(
         self,
         admitted: AdmittedBoundedJob,
@@ -1659,15 +1734,8 @@ class BoundedGpuJobAdapter:
     ) -> BoundedGpuJobReceipt:
         status = str(state["status"]).upper()
         cost = cost_from_status(dict(state), price=admitted.spec.cost.quoted_rate_usd)
-        logs: list[LogRef] = []
-        worker_id = state.get("workerId")
-        if isinstance(worker_id, str) and worker_id and self.pod_client is not None:
-            logs.append(
-                LogRef(
-                    source="runpod_serverless_worker_logs",
-                    ref=self.pod_client.serverless_worker_logs_url(admitted.spec.endpoint_id, worker_id),
-                )
-            )
+        cost_source: Literal["observed", "unsettled", "zero_not_allocated"] = "observed" if cost is not None else "unsettled"
+        logs = self._serverless_worker_logs(admitted.spec.endpoint_id, state)
         release = ObservedRelease(
             state="released_confirmed",
             provider_id=remote_id,
@@ -1678,49 +1746,54 @@ class BoundedGpuJobAdapter:
         if status != RunpodServerlessClient.SUCCESS:
             final_state: Literal["failed", "canceled"] = "canceled" if status == "CANCELLED" else "failed"
             return self._make_receipt(
-                admitted,
-                state=final_state,
-                provider_id=remote_id,
-                cost_observed_usd=cost,
-                cost_source="observed" if cost is not None else "unsettled",
+                admitted, state=final_state, provider_id=remote_id, cost_observed_usd=cost,
+                cost_source=cost_source,
                 error_code="serverless_job_failed" if final_state == "failed" else "",
                 error=str(state.get("error") or f"Serverless job ended as {status}") if final_state == "failed" else "",
-                logs=tuple(logs),
-                release=release,
+                logs=logs, release=release,
             )
         envelope = state.get("output") if isinstance(state.get("output"), Mapping) else {}
-        outputs = _parse_outputs(envelope.get("output"))
-        qual_raw = envelope.get("qualification")
-        verdict = (
-            qualify_gpu_evidence(admitted.spec.gpu, DriverQualificationEvidence.from_mapping(qual_raw))
-            if isinstance(qual_raw, Mapping)
-            else None
+        return self._finalize_with_qualification(
+            admitted, provider_id=remote_id, release=release, cost_usd=cost,
+            cost_source=cost_source, outputs=_parse_outputs(envelope.get("output")),
+            logs=logs, qual_raw=envelope.get("qualification"),
         )
-        if verdict is not None and not verdict.qualified:
-            return self._make_receipt(
-                admitted,
-                state="failed",
-                provider_id=remote_id,
-                cost_observed_usd=cost,
-                cost_source="observed" if cost is not None else "unsettled",
-                error_code="gpu_qualification_failed",
-                error="; ".join(verdict.failed_checks),
-                qualification=verdict,
-                outputs=outputs,
-                logs=tuple(logs),
+
+    def _reconcile_pod(
+        self,
+        admitted: AdmittedBoundedJob,
+        receipt: BoundedGpuJobReceipt,
+        attempts: int,
+    ) -> BoundedGpuJobReceipt:
+        if not receipt.provider_id:
+            reconciled = self._reconcile_lost_pod_create(admitted)
+            return stamp_receipt(replace(reconciled, reconciliation_attempts=attempts))
+        release, missing_scope = self._terminate_pod_release(receipt.provider_id)
+        return stamp_receipt(
+            replace(
+                receipt,
                 release=release,
+                missing_scope=missing_scope or receipt.missing_scope,
+                reconciliation_attempts=attempts,
             )
-        return self._make_receipt(
-            admitted,
-            state="succeeded",
-            provider_id=remote_id,
-            cost_observed_usd=cost,
-            cost_source="observed" if cost is not None else "unsettled",
-            qualification=verdict,
-            outputs=outputs,
-            logs=tuple(logs),
-            release=release,
         )
+
+    def _reconcile_serverless(
+        self,
+        admitted: AdmittedBoundedJob,
+        receipt: BoundedGpuJobReceipt,
+        attempts: int,
+    ) -> BoundedGpuJobReceipt:
+        if not receipt.provider_id or self.serverless_client is None:
+            return stamp_receipt(replace(receipt, reconciliation_attempts=attempts))
+        try:
+            state = self.serverless_client.status(receipt.provider_id)
+        except RunpodApiError:
+            return stamp_receipt(replace(receipt, reconciliation_attempts=attempts))
+        if state["status"] == RunpodServerlessClient.SUCCESS or state["status"] in RunpodServerlessClient.FAILURE_STATUSES:
+            done = self._finalize_serverless_terminal(admitted, receipt.provider_id, state)
+            return stamp_receipt(replace(done, reconciliation_attempts=attempts))
+        return stamp_receipt(replace(receipt, reconciliation_attempts=attempts))
 
     def reconcile(
         self,
@@ -1732,25 +1805,54 @@ class BoundedGpuJobAdapter:
             return receipt
         attempts = receipt.reconciliation_attempts + 1
         if admitted.spec.gpu.lane == WorkloadLane.INTERACTIVE_GPU_POD:
-            if not receipt.provider_id:
+            return self._reconcile_pod(admitted, receipt, attempts)
+        return self._reconcile_serverless(admitted, receipt, attempts)
+
+    def cancel(
+        self,
+        admitted: AdmittedBoundedJob,
+        *,
+        provider_id: str = "",
+        current_receipt: BoundedGpuJobReceipt | None = None,
+    ) -> BoundedGpuJobReceipt:
+        """Idempotently cancel an admitted or active bounded GPU job and observe release."""
+        if current_receipt is not None and current_receipt.release.is_released:
+            return stamp_receipt(replace(current_receipt, state="canceled"))
+        effective_id = provider_id or (current_receipt.provider_id if current_receipt else "")
+        if admitted.spec.gpu.lane == WorkloadLane.INTERACTIVE_GPU_POD:
+            if not effective_id:
                 reconciled = self._reconcile_lost_pod_create(admitted)
-                return stamp_receipt(replace(reconciled, reconciliation_attempts=attempts))
-            release, missing_scope = self._terminate_pod_release(receipt.provider_id)
-            return stamp_receipt(
-                replace(
-                    receipt,
-                    release=release,
-                    missing_scope=missing_scope or receipt.missing_scope,
-                    reconciliation_attempts=attempts,
-                )
+                return stamp_receipt(replace(reconciled, state="canceled"))
+            release, missing_scope = self._terminate_pod_release(effective_id)
+            logs = (
+                (LogRef(source="runpod_pod_logs", ref=self.pod_client.logs_url(effective_id)),)
+                if self.pod_client is not None
+                else ()
             )
-        if not receipt.provider_id or self.serverless_client is None:
-            return stamp_receipt(replace(receipt, reconciliation_attempts=attempts))
-        try:
-            state = self.serverless_client.status(receipt.provider_id)
-        except RunpodApiError:
-            return stamp_receipt(replace(receipt, reconciliation_attempts=attempts))
-        if state["status"] == RunpodServerlessClient.SUCCESS or state["status"] in RunpodServerlessClient.FAILURE_STATUSES:
-            done = self._finalize_serverless_terminal(admitted, receipt.provider_id, state)
-            return stamp_receipt(replace(done, reconciliation_attempts=attempts))
-        return stamp_receipt(replace(receipt, reconciliation_attempts=attempts))
+            return self._make_receipt(
+                admitted, state="canceled", provider_id=effective_id, cost_source="unsettled",
+                missing_scope=missing_scope, logs=logs, release=release,
+            )
+        if not effective_id or self.serverless_client is None:
+            return self._make_receipt(
+                admitted,
+                state="canceled",
+                provider_id=effective_id,
+                cost_source="unsettled",
+                release=ObservedRelease(
+                    state="release_unknown",
+                    provider_id=effective_id,
+                    verification_method="unknown_submission",
+                    observed_at=self._utc_now(),
+                ),
+            )
+        release, cancel_state = self._cancel_serverless_job(effective_id)
+        cost = cost_from_status(dict(cancel_state), price=admitted.spec.cost.quoted_rate_usd)
+        return self._make_receipt(
+            admitted,
+            state="canceled",
+            provider_id=effective_id,
+            cost_observed_usd=cost,
+            cost_source="observed" if cost is not None else "unsettled",
+            release=release,
+        )

@@ -490,3 +490,55 @@ def test_cancel_job_task_terminates_active_scientific_pod_attempt(monkeypatch):
     assert attempt.terminated_at is not None
     job.refresh_from_db()
     assert job.status == Job.Status.CANCELED
+
+
+@pytest.mark.django_db
+@override_settings(RUNPOD_SCIENTIFIC_MAX_JOB_USD="5", RUNPOD_SCIENTIFIC_MONTHLY_USD="50")
+def test_owner_cancel_active_serverless_attempt_calls_provider_cancel_and_never_clobbers_succeeded():
+    tenant = _tenant_with_credit("gpu-cancel-sls", credit_usd=10.0)
+    spec = _serverless_spec_for(tenant, op_id="op-cancel-sls-live")
+    job, _ = admit_bounded_gpu_job(tenant.id, spec, now=NOW)
+    Job.objects.filter(pk=job.pk).update(status=Job.Status.RUNNING)
+    attempt = ScientificAttempt.objects.create(
+        job=job,
+        placement=ScientificAttempt.Placement.SERVERLESS,
+        endpoint_id="ep-cuda-batch",
+        provider_id="sls-live-88",
+        quoted_hourly_usd=Decimal("0"),
+        quoted_per_second_usd="0.001",
+        started_at=dj_timezone.now(),
+        reconcile_after=dj_timezone.now() + timedelta(minutes=5),
+        provider_deadline=dj_timezone.now() + timedelta(minutes=10),
+    )
+
+    cancel_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v2/ep-cuda-batch/cancel/sls-live-88":
+            cancel_calls.append("sls-live-88")
+            return httpx.Response(200, json={"id": "sls-live-88", "status": "CANCELLED", "executionTime": 1500})
+        return httpx.Response(404)
+
+    adapter = BoundedGpuJobAdapter(
+        serverless_client=RunpodServerlessClient(
+            api_key="k",
+            endpoint_id="ep-cuda-batch",
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+        ),
+        utc_now=lambda: NOW,
+    )
+    receipt = cancel_bounded_gpu_job(tenant.id, job.id, spec=spec, adapter=adapter)
+    assert cancel_calls == ["sls-live-88"]
+    assert receipt.state == "canceled"
+    assert receipt.release.state == "released_confirmed"
+    assert receipt.release.verification_method == "serverless_cancel_confirmed"
+    attempt.refresh_from_db()
+    assert attempt.closed_at is not None
+
+    # Already-SUCCEEDED job without stored receipt must NEVER be clobbered to CANCELED.
+    done_spec = _serverless_spec_for(tenant, op_id="op-already-done")
+    done_job, _ = admit_bounded_gpu_job(tenant.id, done_spec, now=NOW)
+    Job.objects.filter(pk=done_job.pk).update(status=Job.Status.SUCCEEDED)
+    cancel_bounded_gpu_job(tenant.id, done_job.id, spec=done_spec, adapter=adapter)
+    done_job.refresh_from_db()
+    assert done_job.status == Job.Status.SUCCEEDED

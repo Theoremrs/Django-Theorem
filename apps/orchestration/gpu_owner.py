@@ -27,11 +27,8 @@ from apps.orchestration.gpu_jobs import (
     BoundedGpuJobAdapter,
     BoundedGpuJobReceipt,
     BoundedGpuJobSpec,
-    ObservedRelease,
     WorkloadLane,
     authorize_bounded_job,
-    stamp_receipt,
-    verify_receipt_hash,
     view_result,
 )
 from apps.orchestration.models import Job, ScientificAttempt, ScientificBudgetGate
@@ -191,6 +188,47 @@ def _map_job_status(receipt_state: str) -> str:
     }.get(receipt_state, Job.Status.RUNNING)
 
 
+def _update_job_from_receipt(locked_job: Job, receipt: BoundedGpuJobReceipt, now: datetime) -> None:
+    metadata = dict(locked_job.kwargs_json or {})
+    metadata["gpu_receipt"] = receipt.to_dict()
+    if receipt.provider_id:
+        metadata["runpod"] = {"placement": receipt.lane, "provider_id": receipt.provider_id}
+    locked_job.kwargs_json = metadata
+    locked_job.status = _map_job_status(receipt.state)
+    locked_job.error = receipt.error
+    locked_job.error_code = receipt.error_code
+    if receipt.outputs:
+        first = receipt.outputs[0]
+        locked_job.output_artifact_key = first.artifact_key
+        locked_job.output_payload_digest = first.payload_digest
+        locked_job.output_artifact_byte_length = first.byte_length
+        locked_job.output_artifact_media_type = first.media_type
+        locked_job.output_artifact_version_id = first.version_id
+    if locked_job.status in (Job.Status.SUCCEEDED, Job.Status.FAILED, Job.Status.CANCELED):
+        locked_job.ended_at = locked_job.ended_at or now
+    locked_job.save()
+
+
+def _update_attempt_from_receipt(
+    locked_job: Job,
+    locked_attempt: ScientificAttempt,
+    receipt: BoundedGpuJobReceipt,
+    now: datetime,
+) -> None:
+    if receipt.provider_id and not locked_attempt.provider_id:
+        locked_attempt.provider_id = receipt.provider_id
+    if receipt.release.state == "not_allocated":
+        locked_attempt.disposition = ScientificAttempt.Disposition.DECLINED
+        locked_attempt.closed_at = locked_attempt.closed_at or now
+    elif receipt.release.state == "released_confirmed":
+        locked_attempt.terminated_at = locked_attempt.terminated_at or now
+        if receipt.cost_source == "observed" and receipt.cost_observed_usd is not None:
+            scientific.charge(locked_job, receipt.cost_observed_usd)
+            locked_attempt.disposition = ScientificAttempt.Disposition.METERED
+            locked_attempt.closed_at = locked_attempt.closed_at or now
+    locked_attempt.save(update_fields=["provider_id", "terminated_at", "closed_at", "disposition"])
+
+
 def _persist_receipt_and_attempt(
     job: Job,
     attempt: ScientificAttempt | None,
@@ -199,41 +237,10 @@ def _persist_receipt_and_attempt(
     now = timezone.now()
     with transaction.atomic():
         locked_job = Job.objects.select_for_update().get(pk=job.pk)
-        metadata = dict(locked_job.kwargs_json or {})
-        metadata["gpu_receipt"] = receipt.to_dict()
-        if receipt.provider_id:
-            metadata["runpod"] = {"placement": receipt.lane, "provider_id": receipt.provider_id}
-        locked_job.kwargs_json = metadata
-        locked_job.status = _map_job_status(receipt.state)
-        locked_job.error = receipt.error
-        locked_job.error_code = receipt.error_code
-        if receipt.outputs:
-            first = receipt.outputs[0]
-            locked_job.output_artifact_key = first.artifact_key
-            locked_job.output_payload_digest = first.payload_digest
-            locked_job.output_artifact_byte_length = first.byte_length
-            locked_job.output_artifact_media_type = first.media_type
-            locked_job.output_artifact_version_id = first.version_id
-        if locked_job.status in (Job.Status.SUCCEEDED, Job.Status.FAILED, Job.Status.CANCELED):
-            locked_job.ended_at = locked_job.ended_at or now
-        locked_job.save()
-
+        _update_job_from_receipt(locked_job, receipt, now)
         if attempt is not None:
             locked_attempt = ScientificAttempt.objects.select_for_update().get(pk=attempt.pk)
-            if receipt.provider_id and not locked_attempt.provider_id:
-                locked_attempt.provider_id = receipt.provider_id
-            if receipt.release.state == "not_allocated":
-                locked_attempt.disposition = ScientificAttempt.Disposition.DECLINED
-                locked_attempt.closed_at = locked_attempt.closed_at or now
-            elif receipt.release.state == "released_confirmed":
-                locked_attempt.terminated_at = locked_attempt.terminated_at or now
-                if receipt.cost_source == "observed" and receipt.cost_observed_usd is not None:
-                    scientific.charge(locked_job, receipt.cost_observed_usd)
-                    locked_attempt.disposition = ScientificAttempt.Disposition.METERED
-                    locked_attempt.closed_at = locked_attempt.closed_at or now
-            locked_attempt.save(
-                update_fields=["provider_id", "terminated_at", "closed_at", "disposition"]
-            )
+            _update_attempt_from_receipt(locked_job, locked_attempt, receipt, now)
 
 
 def _admitted_from_job(job: Job, bound_spec: BoundedGpuJobSpec) -> AdmittedBoundedJob:
@@ -309,7 +316,7 @@ def cancel_bounded_gpu_job(
     *,
     spec: BoundedGpuJobSpec,
     adapter: BoundedGpuJobAdapter,
-) -> BoundedGpuJobReceipt:
+) -> BoundedGpuJobReceipt | None:
     """Cancel a tenant-owned bounded GPU job; never makes provider calls before allocation."""
     now = timezone.now()
     with transaction.atomic():
@@ -317,8 +324,7 @@ def cancel_bounded_gpu_job(
         attempt = ScientificAttempt.objects.filter(job_id=job.pk).first()
         if job.status in (Job.Status.SUCCEEDED, Job.Status.FAILED):
             stored = (job.kwargs_json or {}).get("gpu_receipt")
-            if isinstance(stored, Mapping):
-                return BoundedGpuJobReceipt.from_dict(stored)
+            return BoundedGpuJobReceipt.from_dict(stored) if isinstance(stored, Mapping) else None
         job.status = Job.Status.CANCELED
         job.ended_at = job.ended_at or now
         job.save(update_fields=["status", "ended_at", "updated_at"])
@@ -330,26 +336,10 @@ def cancel_bounded_gpu_job(
         return receipt
 
     stored = (job.kwargs_json or {}).get("gpu_receipt")
+    current = BoundedGpuJobReceipt.from_dict(stored) if isinstance(stored, Mapping) else None
     bound_spec = _bind_spec_to_attempt(spec, job, attempt)
     admitted = _admitted_from_job(job, bound_spec)
-    if isinstance(stored, Mapping):
-        current = BoundedGpuJobReceipt.from_dict(stored)
-        reconciled = adapter.reconcile(admitted, current)
-        canceled_receipt = stamp_receipt(replace(reconciled, state="canceled"))
-    else:
-        canceled_receipt = adapter._make_receipt(
-            admitted,
-            state="canceled",
-            provider_id=attempt.provider_id,
-            cost_source="unsettled",
-            release=ObservedRelease(
-                state="release_pending" if attempt.provider_id else "release_unknown",
-                provider_id=attempt.provider_id,
-                verification_method="cancel_requested",
-                observed_at=now,
-            ),
-        )
-        canceled_receipt = adapter.reconcile(admitted, canceled_receipt)
+    canceled_receipt = adapter.cancel(admitted, provider_id=attempt.provider_id, current_receipt=current)
     _persist_receipt_and_attempt(job, attempt, canceled_receipt)
     return canceled_receipt
 
