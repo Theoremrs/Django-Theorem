@@ -1284,3 +1284,77 @@ def test_spec_env_refuses_embedded_secret_keys():
             permission=_pod_spec().permission,
             env={"RUNPOD_API_KEY": "must-not-be-here"},
         )
+
+
+# ---------------------------------------------------------------------------
+# Unit 4: Worker-to-control-plane actual driver/API qualification boundary
+# ---------------------------------------------------------------------------
+
+
+def test_worker_gpu_qualification_probe_integrates_with_control_plane_qualifier(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    worker_path = Path(__file__).resolve().parents[1] / "runpod" / "theorem_scientific_python_worker" / "worker.py"
+    spec = importlib.util.spec_from_file_location("theorem_sci_worker_gpu01", worker_path)
+    assert spec is not None and spec.loader is not None
+    worker_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker_mod)
+
+    icd_dir = tmp_path / "icd.d"
+    icd_dir.mkdir()
+    nvidia_icd = icd_dir / "nvidia_icd.json"
+    nvidia_icd.write_text('{"ICD": {"library_path": "libGLX_nvidia.so.0"}}')
+
+    # Case 1: nvidia-smi succeeds, but CUDA runtime probe fails -> nvidia_smi_only, NOT qualified!
+    raw_smi_only = worker_mod.gpu_qualification(
+        identity={"gpu_name": "NVIDIA GeForce RTX 4090", "driver": "570.12", "cuda_version": "12.8"},
+        cuda_probe=lambda: (False, None),
+        vulkan_probe=lambda: ((), None, False),
+        env={"NVIDIA_DRIVER_CAPABILITIES": "compute,utility"},
+    )
+    verdict_smi = qualify_gpu_evidence(
+        _serverless_spec().gpu,
+        DriverQualificationEvidence.from_mapping(raw_smi_only),
+    )
+    assert verdict_smi.qualified is False
+    assert verdict_smi.nvidia_smi_only is True
+
+    # Case 2: Vulkan reports software rasterizer llvmpipe (CPU) -> rejected by control plane!
+    llvmpipe_summary = (
+        "GPU0:\n"
+        "\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n"
+        "\tdeviceName = llvmpipe (LLVM 19.1.0, 256 bits)\n"
+    )
+    parsed_sw = worker_mod.parse_vulkaninfo_summary(llvmpipe_summary)
+    assert parsed_sw == ("llvmpipe (LLVM 19.1.0, 256 bits)", False)
+
+    raw_sw = worker_mod.gpu_qualification(
+        identity={"gpu_name": "NVIDIA GeForce RTX 4090", "driver": "570.12", "cuda_version": "12.8"},
+        cuda_probe=lambda: (True, "12.8"),
+        vulkan_probe=lambda: ((str(nvidia_icd),), parsed_sw[0], parsed_sw[1]),
+        env={"NVIDIA_DRIVER_CAPABILITIES": "graphics,compute,utility"},
+    )
+    vulkan_only_req = GpuRequirement(
+        lane=WorkloadLane.INTERACTIVE_GPU_POD,
+        required_apis=(GpuApiCapability.VULKAN,),
+        gpu_type_id="NVIDIA GeForce RTX 4090",
+    )
+    assert qualify_gpu_evidence(vulkan_only_req, DriverQualificationEvidence.from_mapping(raw_sw)).qualified is False
+
+    # Case 3: Real hardware Vulkan discrete GPU + NVIDIA ICD + graphics driver capability -> qualified!
+    hw_summary = (
+        "GPU0:\n"
+        "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        "\tdeviceName = NVIDIA GeForce RTX 4090\n"
+    )
+    parsed_hw = worker_mod.parse_vulkaninfo_summary(hw_summary)
+    assert parsed_hw == ("NVIDIA GeForce RTX 4090", True)
+
+    raw_hw = worker_mod.gpu_qualification(
+        identity={"gpu_name": "NVIDIA GeForce RTX 4090", "driver": "570.12", "cuda_version": "12.8"},
+        cuda_probe=lambda: (True, "12.8"),
+        vulkan_probe=lambda: ((str(nvidia_icd),), parsed_hw[0], parsed_hw[1]),
+        env={"NVIDIA_DRIVER_CAPABILITIES": "graphics,compute,utility"},
+    )
+    assert qualify_gpu_evidence(vulkan_only_req, DriverQualificationEvidence.from_mapping(raw_hw)).qualified is True
