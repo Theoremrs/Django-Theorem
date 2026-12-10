@@ -5,6 +5,8 @@ and strictly env-gated live optimizer qualification.
 from __future__ import annotations
 
 import os
+import json
+from pathlib import Path
 
 import pytest
 
@@ -14,9 +16,9 @@ from apps.harness_generations.gepa_worker import (
     SemanticCorpusSplit,
     build_gepa_inputs_strictly_withholding_assessment,
     package_semantic_candidate_receipt,
+    run_live_gepa,
     verify_installed_dspy_gepa_pins,
 )
-from apps.harness_generations.openevolve_adapter import LiveOptimizerUnavailableError
 
 
 def test_hg_a40_strict_train_val_assessment_separation_and_provenance_receipt():
@@ -70,9 +72,58 @@ def test_hg_a40_live_dspy_gepa_gate():
             "Live DSPy/GEPA gate requires THEOREM_RUN_LIVE_GEPA=1, pinned dspy==3.5.0 and "
             "gepa==0.1.4 installed, and authorized proposer LLM credentials."
         )
-    try:
-        dspy_v, gepa_v = verify_installed_dspy_gepa_pins()
-    except LiveOptimizerUnavailableError as exc:
-        pytest.fail(str(exc))
-    assert dspy_v == "3.5.0"
-    assert gepa_v == "0.1.4"
+    verify_installed_dspy_gepa_pins()
+    import dspy
+
+    workload = json.loads(Path(os.environ["THEOREM_GEPA_SEARCH_JSON"]).read_text())
+    split = SemanticCorpusSplit(*(frozenset(workload[name]) for name in (
+        "training_lineage_ids", "validation_lineage_ids", "withheld_assessment_lineage_ids",
+    )))
+    task = dspy.LM(os.environ["THEOREM_GEPA_TASK_MODEL"], cache=False, num_retries=0)
+    reflection = dspy.LM(os.environ["THEOREM_GEPA_REFLECTION_MODEL"], cache=False, num_retries=0)
+
+    def measured_cost():
+        calls = [*task.history, *reflection.history]
+        values = [call.get("cost") for call in calls]
+        return sum(values) if values and all(value is not None for value in values) else None
+
+    receipt = run_live_gepa(
+        experiment_id=workload["experiment_id"], instructions=workload["instructions"],
+        split=split, examples_by_lineage=workload["examples_by_lineage"],
+        task_lm=task, reflection_lm=reflection, read_provider_cost=measured_cost,
+        max_metric_calls=workload["max_metric_calls"], seed=workload["seed"],
+    )
+    assert receipt.feedback_diagnostics_consumed > 0
+    assert receipt.candidate_artifact["instructions"]
+    assert not receipt.auto_activated
+
+
+def test_gepa_refuses_missing_declared_training_lineage():
+    split = SemanticCorpusSplit(frozenset({"missing"}), frozenset({"validation"}),
+                                frozenset({"heldout"}))
+    with pytest.raises(CorpusLeakageError, match="missing"):
+        build_gepa_inputs_strictly_withholding_assessment(
+            split, {"validation": {"causal_lineage_id": "validation"}}
+        )
+
+
+def test_pinned_gepa_compile_with_offline_lm_fixture():
+    """Real compile API smoke, not a live optimizer or improvement claim."""
+    pytest.importorskip("dspy")
+    pytest.importorskip("gepa")
+    from dspy.utils import DummyLM
+
+    split = SemanticCorpusSplit(frozenset({"train"}), frozenset({"val"}), frozenset({"holdout"}))
+    rows = {
+        i: {"causal_lineage_id": i, "question": i, "answer": "ok", "diagnostic": "fixture"}
+        for i in ("train", "val")
+    }
+    receipt = run_live_gepa(
+        experiment_id="offline-pinned", instructions="Answer.", split=split,
+        examples_by_lineage=rows, task_lm=DummyLM([{"answer": "ok"}] * 20),
+        reflection_lm=DummyLM([{}]), read_provider_cost=lambda: None,
+        max_metric_calls=4, seed=1,
+    )
+    assert receipt.feedback_diagnostics_consumed == 4
+    assert receipt.external_cost_units is None
+    assert receipt.assessment_corpus_withheld and not receipt.auto_activated

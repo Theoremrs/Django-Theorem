@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import math
 import re
+import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from apps.harness_generations.contract import OPENEVOLVE_PIN, sha256_prefixed
+from apps.harness_generations.contract import OPENEVOLVE_PIN, canonical_json_bytes, sha256_prefixed
 from apps.harness_generations.sandbox import SandboxEvaluationResult, run_sandboxed_evaluation
 
 EVOLVE_START = "# EVOLVE-BLOCK-START"
@@ -109,9 +111,12 @@ def verify_immutable_regions_preserved(base_source: str, candidate_source: str) 
         rf"{re.escape(EVOLVE_START)}\n.*?\n[ \t]*{re.escape(EVOLVE_END)}",
         re.DOTALL,
     )
-    base_outside = pattern.sub("<MUTABLE>", base_source)
-    cand_outside = pattern.sub("<MUTABLE>", candidate_source)
-    return base_outside == cand_outside
+    if any(src.count(EVOLVE_START) != 1 or src.count(EVOLVE_END) != 1
+           for src in (base_source, candidate_source)):
+        return False
+    base_outside, base_count = pattern.subn("<MUTABLE>", base_source)
+    cand_outside, cand_count = pattern.subn("<MUTABLE>", candidate_source)
+    return base_count == cand_count == 1 and base_outside == cand_outside
 
 
 def verify_installed_openevolve_pin() -> str:
@@ -191,26 +196,110 @@ def run_sandbox_mutation_trial(
     return results, checkpoint
 
 
+def score_search_candidate(
+    path: str | Path,
+    base_source: str,
+    evaluator_source: str,
+    search_payload: dict[str, Any],
+    *,
+    timeout_seconds: float,
+) -> dict[str, float]:
+    """Score search evidence only. Protected assessment never enters this process."""
+    source = Path(path).read_text(encoding="utf-8")
+    refusal = {"combined_score": 0.0, "accepted": 0.0}
+    if not verify_immutable_regions_preserved(base_source, source):
+        return refusal
+    result = run_sandboxed_evaluation(source, evaluator_source, search_payload,
+                                      timeout_seconds=timeout_seconds)
+    if not result.qualified or result.score is None or not math.isfinite(result.score):
+        return refusal
+    return {"combined_score": result.score, "accepted": 1.0}
+
+
 async def run_live_openevolve(
     *,
     initial_program_path: Path,
     evaluator_path: Path,
+    search_payload: dict[str, Any],
     config_path: Path,
-    iterations: int = 3,
+    output_dir: Path,
+    iterations: int,
+    read_provider_cost: Any,
+    checkpoint_path: Path | None = None,
+    timeout_seconds: float = 2.0,
 ) -> dict[str, Any]:
-    """Invoke the actual pinned `openevolve==0.4.1` library (HG-A38 live-optimizer gate)."""
+    """Invoke OpenEvolve with an operator-approved config and capped provider."""
+    if iterations < 1 or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("positive iteration and sandbox time limits are required")
     version = verify_installed_openevolve_pin()
-    from openevolve import OpenEvolve  # type: ignore[import-not-found]
+    from openevolve import OpenEvolve
+    from openevolve.config import load_config
 
-    evo = OpenEvolve(
-        initial_program_path=str(initial_program_path),
-        evaluation_file=str(evaluator_path),
-        config_path=str(config_path),
-    )
-    best = await evo.run(iterations=iterations)
+    base = initial_program_path.read_text(encoding="utf-8")
+    evaluator = evaluator_path.read_text(encoding="utf-8")
+    removed = apply_evolve_block_mutation(base, StructuralMutationOp.REMOVE)
+    if not verify_immutable_regions_preserved(base, removed):
+        raise ValueError("requires one authorized evolve block")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    provenance = {
+        "optimizer_pin": OPENEVOLVE_PIN,
+        "initial_source_digest": sha256_prefixed(base.encode()),
+        "search_evaluator_digest": sha256_prefixed(evaluator.encode()),
+        "search_corpus_digest": sha256_prefixed(canonical_json_bytes(search_payload)),
+        "config_digest": sha256_prefixed(config_path.read_bytes()),
+    }
+    pin_path = output_dir / "theorem-search-pins.json"
+    if checkpoint_path is None:
+        with pin_path.open("xb") as f:
+            f.write(canonical_json_bytes(provenance))
+    elif (
+        not checkpoint_path.is_dir()
+        or not checkpoint_path.resolve().is_relative_to((output_dir / "checkpoints").resolve())
+        or pin_path.read_bytes() != canonical_json_bytes(provenance)
+    ):
+        raise ValueError("checkpoint does not match the pinned experiment output and provenance")
+
+    with tempfile.TemporaryDirectory(prefix="theorem-search-evaluator-") as directory:
+        bridge = Path(directory) / "bridge.py"
+        bridge.write_text(
+            "from apps.harness_generations.openevolve_adapter import score_search_candidate\n"
+            "def evaluate(path):\n"
+            f"    return score_search_candidate(path, {base!r}, {evaluator!r}, "
+            f"{search_payload!r}, timeout_seconds={timeout_seconds!r})\n",
+            encoding="utf-8",
+        )
+        # Include incumbent/no-op and removal even if not retained by the optimizer.
+        alternatives = []
+        for op, source in (("no_op", base), ("remove", removed)):
+            alternative = Path(directory) / f"{op}.py"
+            alternative.write_text(source, encoding="utf-8")
+            alternatives.append({
+                "id": op, "parent_id": sha256_prefixed(base.encode()), "source": source,
+                "source_digest": sha256_prefixed(source.encode()),
+                "search_metrics": score_search_candidate(
+                    alternative, base, evaluator, search_payload, timeout_seconds=timeout_seconds,
+                ),
+            })
+        if alternatives[0]["search_metrics"]["accepted"] != 1.0:
+            raise LiveOptimizerUnavailableError("incumbent could not run in the protected search sandbox")
+
+        evo = OpenEvolve(initial_program_path=str(initial_program_path), evaluation_file=str(bridge),
+                         config=load_config(config_path), output_dir=str(output_dir))
+        best = await evo.run(iterations=iterations,
+                             checkpoint_path=str(checkpoint_path) if checkpoint_path else None)
+    population = [
+        {"id": program.id, "parent_id": program.parent_id, "source": program.code,
+         "source_digest": sha256_prefixed(program.code.encode()), "search_metrics": program.metrics}
+        for program in evo.database.programs.values()
+        if program.metrics.get("accepted") == 1.0
+        and verify_immutable_regions_preserved(base, program.code)
+    ]
     return {
+        **provenance,
         "optimizer_pin": f"openevolve=={version}",
-        "best_program_id": getattr(best, "id", None),
-        "best_metrics": getattr(best, "metrics", {}),
+        "best_program_id": best.id if best and any(p["id"] == best.id for p in population) else None,
+        "population": population,
+        "alternatives": alternatives,
+        "external_cost_units": read_provider_cost(),
         "auto_activated": False,
     }

@@ -1,30 +1,33 @@
-"""HG-R03 — Continual LoRA adaptation, forgetting measurement, and prior adapter restore."""
-
-from __future__ import annotations
-
+"""HG-R03 — Sequential adaptation and immutable prior-adapter restoration."""
 import os
-from pathlib import Path
 
 import pytest
 
-from apps.harness_generations.contract import HUGINN_MODEL_ID, HUGINN_MODEL_REVISION
+from apps.harness_generations.research.study import load_operator_study, run_matched_study
 
 
-def test_hg_r03_continual_adaptation_forgetting_and_restore(tmp_path: Path):
+def test_hg_r03_continual_adaptation_forgetting_and_restore():
     if os.environ.get("THEOREM_RUN_HUGINN_LORA") != "1":
-        pytest.skip(
-            f"BLOCKED (owner-authorized continual GPU training required): set THEOREM_RUN_HUGINN_LORA=1 "
-            f"with two disjoint episodic batches and prior competency holdout for "
-            f"{HUGINN_MODEL_ID}@{HUGINN_MODEL_REVISION}."
+        pytest.skip("operator-authorized continual LoRA runtime and datasets required")
+    plan, runtime = load_operator_study("HG_R03")
+    a, b, prior, new = (set(plan[field]) for field in (
+        "batch_a_lineage_ids", "batch_b_lineage_ids", "prior_lineage_ids", "new_lineage_ids",
+    ))
+    assert all((a, b, prior, new)) and len(a | b | prior | new) == sum(map(len, (a, b, prior, new)))
+    base = runtime.base_digest()
+    first = runtime.train_immutable("batch_a", parent=None)
+    second = runtime.train_immutable("batch_b", parent=first)
+    assert first != second and runtime.base_digest() == base
+    assert runtime.restore_and_identify(first) == first
+    for family, holdout in (("prior", prior), ("new", new)):
+        report = run_matched_study(
+            lineages=sorted(holdout), arms=["base", "first", "second"],
+            contrasts={"first_vs_base": {"base": -1, "first": 1, "second": 0},
+                       "second_vs_first": {"base": 0, "first": -1, "second": 1}},
+            budget_per_run=plan["budget_per_run"], seed=plan["seed"],
+            minimum_effect=plan["minimum_useful_effect"],
+            run=lambda lineage, arm, budget: runtime.run_adapter(
+                lineage, {"base": None, "first": first, "second": second}[arm], budget,
+            ),
         )
-    batch_a = os.environ.get("THEOREM_CONTINUAL_BATCH_A")
-    batch_b = os.environ.get("THEOREM_CONTINUAL_BATCH_B")
-    prior_eval = os.environ.get("THEOREM_PRIOR_COMPETENCY_HOLDOUT")
-    if not (batch_a and batch_b and prior_eval):
-        pytest.skip(
-            "BLOCKED: THEOREM_CONTINUAL_BATCH_A, THEOREM_CONTINUAL_BATCH_B, and "
-            "THEOREM_PRIOR_COMPETENCY_HOLDOUT must be set to disjoint datasets."
-        )
-    assert Path(batch_a).exists() and Path(batch_b).exists() and Path(prior_eval).exists()
-    # Full sequential training harness runs only when authorized GPU & datasets are provisioned.
-    pytest.skip("BLOCKED: awaiting operator-provisioned GPU runner for sequential LoRA batch study.")
+        runtime.record(family, report)

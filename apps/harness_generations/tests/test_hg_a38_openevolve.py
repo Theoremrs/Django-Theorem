@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import json
 from pathlib import Path
 
 import pytest
@@ -38,7 +39,7 @@ def select_context(items):
 """.strip()
 
 PROTECTED_EVALUATOR = """
-def evaluate(cand_mod):
+def evaluate(cand_mod, holdout):
     data = ["a", "b", "a", "c", None, "b"]
     res = cand_mod.select_context(data)
     if res is None:
@@ -49,6 +50,8 @@ def evaluate(cand_mod):
 
 
 def test_hg_a38_structural_adapter_noop_replace_remove_and_checkpoint_restart(tmp_path: Path):
+    if not all(os.environ.get(f"HARNESS_EVOLUTION_SANDBOX_{key}") for key in ("IMAGE", "SOCKET")):
+        pytest.skip("requires a provisioned gVisor sandbox")
     ckpt_path = tmp_path / "openevolve_checkpoint.json"
     mutations = [
         (StructuralMutationOp.NO_OP, ""),
@@ -111,8 +114,22 @@ def test_hg_a38_live_openevolve_gate():
             initial_program_path=Path(os.environ["THEOREM_OPENEVOLVE_PROGRAM_PATH"]),
             evaluator_path=Path(os.environ["THEOREM_OPENEVOLVE_EVALUATOR_PATH"]),
             config_path=Path(cfg),
+            search_payload=json.loads(Path(os.environ["THEOREM_OPENEVOLVE_SEARCH_JSON"]).read_text()),
+            output_dir=Path(os.environ["THEOREM_OPENEVOLVE_OUTPUT_DIR"]),
+            read_provider_cost=lambda: None,
             iterations=int(os.environ.get("THEOREM_OPENEVOLVE_ITERATIONS", "2")),
         )
     )
     assert res["optimizer_pin"] == OPENEVOLVE_PIN
+    assert res["population"]
     assert res["auto_activated"] is False
+
+
+def test_protected_search_bridge_does_not_run_immutable_mutations(tmp_path):
+    from apps.harness_generations.openevolve_adapter import score_search_candidate
+
+    candidate = tmp_path / "candidate.py"
+    candidate.write_text(BASE_COMPONENT_SOURCE.replace("x is not None", "True"))
+    assert score_search_candidate(
+        candidate, BASE_COMPONENT_SOURCE, PROTECTED_EVALUATOR, {}, timeout_seconds=1,
+    ) == {"combined_score": 0.0, "accepted": 0.0}
