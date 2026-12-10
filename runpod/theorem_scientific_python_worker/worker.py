@@ -456,6 +456,102 @@ def gpu_identity() -> dict[str, str | None]:
     return identity
 
 
+def parse_vulkaninfo_summary(text: str) -> tuple[str | None, bool]:
+    """Extract ``(device_name, is_hardware)`` from ``vulkaninfo --summary`` output."""
+    device_name: str | None = None
+    device_type = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("deviceType") and "=" in line:
+            device_type = line.split("=", 1)[1].strip().upper()
+        elif line.startswith("deviceName") and "=" in line:
+            candidate = line.split("=", 1)[1].strip()
+            is_hw = (
+                "DISCRETE_GPU" in device_type or "INTEGRATED_GPU" in device_type
+            ) and not any(m in candidate.lower() for m in ("llvmpipe", "lavapipe", "swiftshader"))
+            if is_hw:
+                return candidate, True
+            if device_name is None:
+                device_name = candidate
+    return device_name, False
+
+
+def _probe_cuda_runtime() -> tuple[bool, str | None]:
+    """Verify actual CUDA runtime/driver initialization, not just nvidia-smi."""
+    python = THEOREM_ENV / "bin" / "python"
+    if not python.exists():
+        return False, None
+    script = (
+        "import json\n"
+        "try:\n"
+        "  import torch\n"
+        "  ok = bool(torch.cuda.is_available())\n"
+        "  ver = getattr(torch.version, 'cuda', None)\n"
+        "  if ok: _ = torch.zeros(1, device='cuda').sum().item()\n"
+        "  print(json.dumps({'ok': ok, 'version': ver}))\n"
+        "except Exception:\n"
+        "  print(json.dumps({'ok': False, 'version': None}))\n"
+    )
+    try:
+        completed = subprocess.run(
+            [str(python), "-I", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        data = json.loads(completed.stdout.strip() or "{}")
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False, None
+    return bool(data.get("ok")), data.get("version")
+
+
+def _probe_vulkan_hardware() -> tuple[tuple[str, ...], str | None, bool]:
+    """Discover Vulkan ICD manifests and query ``vulkaninfo --summary``."""
+    icds: list[str] = []
+    explicit = os.environ.get("VK_ICD_FILENAMES", "").strip()
+    if explicit:
+        icds.extend(part for part in explicit.split(os.pathsep) if part and Path(part).is_file())
+    for directory in (Path("/usr/share/vulkan/icd.d"), Path("/etc/vulkan/icd.d")):
+        if directory.is_dir():
+            icds.extend(str(path) for path in sorted(directory.glob("*.json")) if path.is_file())
+    vulkaninfo = shutil.which("vulkaninfo")
+    if not vulkaninfo:
+        return tuple(dict.fromkeys(icds)), None, False
+    try:
+        completed = subprocess.run([vulkaninfo, "--summary"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return tuple(dict.fromkeys(icds)), None, False
+    device_name, is_hw = parse_vulkaninfo_summary(completed.stdout)
+    return tuple(dict.fromkeys(icds)), device_name, is_hw
+
+
+def gpu_qualification(
+    *,
+    identity: Mapping[str, str | None] | None = None,
+    cuda_probe: Any | None = None,
+    vulkan_probe: Any | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Emit structured GPU driver/API qualification evidence consumable by ``gpu_jobs``."""
+    ident = dict(identity) if identity is not None else gpu_identity()
+    cuda_ok, cuda_ver = (cuda_probe or _probe_cuda_runtime)()
+    icd_paths, vk_device, vk_hw = (vulkan_probe or _probe_vulkan_hardware)()
+    source_env = env if env is not None else os.environ
+    caps_raw = str(source_env.get("NVIDIA_DRIVER_CAPABILITIES") or "")
+    caps = [part.strip() for part in caps_raw.split(",") if part.strip()]
+    return {
+        "nvidia_smi_gpu_name": ident.get("gpu_name"),
+        "nvidia_driver_version": ident.get("driver"),
+        "cuda_driver_version": ident.get("cuda_version"),
+        "cuda_runtime_ok": bool(cuda_ok),
+        "cuda_runtime_version": cuda_ver,
+        "vulkan_icd_paths": list(icd_paths),
+        "vulkan_device_name": vk_device,
+        "vulkan_is_hardware": bool(vk_hw),
+        "driver_capabilities_env": caps,
+    }
+
+
 def _pack(job_dir: Path, logs: Mapping[str, Path], worker_json: Path, destination: Path) -> None:
     def regular_only(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
         return info if info.isfile() or info.isdir() else None

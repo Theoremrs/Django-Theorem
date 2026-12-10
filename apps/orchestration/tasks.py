@@ -1234,7 +1234,20 @@ def cancel_job_task(job_id: str) -> dict:
     runpod_metadata = job.kwargs_json.get("runpod") or {}
     remote_job_id = runpod_metadata.get("job_id")
     endpoint_id = runpod_metadata.get("endpoint_id") or _runpod_endpoint_id(job.operation)
-    if job.operation == scientific.OPERATION:
+    if job.operation in scientific.PAID_RUNPOD_OPERATIONS:
+        pod_attempt = ScientificAttempt.objects.filter(
+            job_id=job.id,
+            placement=ScientificAttempt.Placement.POD,
+            closed_at__isnull=True,
+            terminated_at__isnull=True,
+        ).first()
+        if pod_attempt is not None:
+            pod_attempts.mark_due(pod_attempt)
+            if settings.OFFLOAD_EXECUTION_MODE == "runpod":
+                try:
+                    pod_attempts.reconcile(pod_attempt, _pod_client())
+                except (RunpodPodApiError, RunpodPodConfigurationError) as exc:
+                    _append_log(job, f"[RunPod] Pod cancel deferred: {exc}")
         attempt = ScientificAttempt.objects.filter(
             job_id=job.id, placement=ScientificAttempt.Placement.SERVERLESS,
         ).first()

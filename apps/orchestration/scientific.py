@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import timedelta, timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 from uuid import UUID
@@ -32,6 +33,8 @@ from apps.orchestration.artifacts import (
 )
 
 OPERATION = "scientific_python.run"
+BOUNDED_GPU_OPERATION = "gpu_job.run"
+PAID_RUNPOD_OPERATIONS = frozenset({OPERATION, BOUNDED_GPU_OPERATION})
 CONTRACT = "theorem.scientific_python.v1"
 OUTPUT_EXTENSION = "tar.gz"
 # The worker's runner shares the job's deadline; RunPod's own execution timeout
@@ -93,6 +96,12 @@ class ScientificParams(BaseModel):
 
 
 def parse_params(raw: dict[str, Any]) -> ScientificParams:
+    raw_resources = raw.get("resources") if isinstance(raw, dict) else None
+    raw_gpu = raw_resources.get("gpu") if isinstance(raw_resources, dict) else None
+    if isinstance(raw_gpu, str) and raw_gpu.strip().lower() in ("mps", "metal", "apple_metal", "apple-mps"):
+        raise ArtifactValidationError(
+            "params.resources.gpu: Apple Metal / MPS remains on local Mac hosts and cannot run on RunPod"
+        )
     try:
         params = ScientificParams.model_validate(raw)
     except ValidationError as exc:
@@ -180,7 +189,7 @@ def reserved_usd(tenant_id: UUID) -> Decimal:
     total = Job.objects.filter(
         _outstanding_reservation(),
         tenant_id=tenant_id,
-        operation=OPERATION,
+        operation__in=PAID_RUNPOD_OPERATIONS,
     ).aggregate(total=Sum("estimated_cost_usd"))["total"]
     return total or Decimal(0)
 
@@ -215,7 +224,7 @@ def month_spend_usd() -> Decimal:
     recorded_this_month = Q(scientific_attempt__closed_at__gte=month_start) | Q(
         scientific_attempt__isnull=True, created_at__gte=month_start,
     )
-    totals = Job.objects.filter(operation=OPERATION).aggregate(
+    totals = Job.objects.filter(operation__in=PAID_RUNPOD_OPERATIONS).aggregate(
         spent=Sum("cost_usd", filter=recorded_this_month),
         reserved=Sum("estimated_cost_usd", filter=_outstanding_reservation(month_start)),
     )
@@ -305,6 +314,11 @@ def pod_request(
     request["result_url"] = store.presign_put_content(
         job.tenant_id, result_artifact_key, content_type="application/json"
     )
+    stop_at = (
+        (timezone.now() + timedelta(seconds=pod_deadline_seconds(job)))
+        .astimezone(dt_timezone.utc)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
     pod = {
         "name": name,
         "image": settings.RUNPOD_SCIENTIFIC_IMAGE_DIGEST,
@@ -312,6 +326,8 @@ def pod_request(
         # torch's CUDA 13 wheels need a driver that supports CUDA 13.
         "gpu": {"id": settings.RUNPOD_SCIENTIFIC_POD_GPU_TYPE, "count": 1, "minCudaVersion": "13.0"},
         "disk": settings.RUNPOD_SCIENTIFIC_POD_DISK_GB,
+        "stopAt": stop_at,
+        "restarts": {"policy": "NEVER", "terminateOnExit": True},
         "cmd": POD_COMMAND,
         "env": {"THEOREM_SCIENTIFIC_REQUEST": json.dumps(request, sort_keys=True)},
     }
