@@ -66,16 +66,65 @@ explicit training and independent assessment text and a token cap, checks the
 original base parameters in situ, and compares assessment logits before and
 after reloading onto a fresh pinned base.
 
-HG-R03/R04/R05/R06 take operator-owned plans at
-`THEOREM_HG_R0x_PLAN_JSON` and `THEOREM_PROTECTED_RESEARCH_FACTORY=module:attribute`.
-The operator runtime owns the protected evidence, concrete scoped components,
-approved budget enforcement, durable evidence recording and actual inference
-or training. The harness gates execution before loading the runtime. Matched
-studies counterbalance via seeded random order, retain missing cases and
-measure uncertainty over complete causal-lineage rows. An inconclusive or
-regressive study is a valid measurement, not an improvement. R06 runs only if
-the actual runtime supports and verifies scoped checkpoint/restore and
-revocation. No default GPU or persistent-state runtime is supplied.
+### R03 — Continual Huginn adaptation
+
+The shipped trainer reads an operator-only plan at `THEOREM_HG_R03_PLAN_JSON`
+after `THEOREM_RUN_HUGINN_LORA=1`. Provision an existing private
+`THEOREM_PROTECTED_RESEARCH_OUTPUT` directory, reviewed local Hugging Face
+cache for the exact Huginn revision, and a locked compatible CUDA/PyTorch,
+Transformers, and PEFT environment. Use a worker with network access disabled.
+The trainer uses local-files-only model and tokenizer loading and will not
+download weights. It never updates the active native adapter.
+
+The plan supplies four pairwise disjoint lineage lists,
+`batch_a_lineage_ids`, `batch_b_lineage_ids`, `prior_lineage_ids`, and
+`new_lineage_ids`. Use at least two assessment tasks in each assessment
+stratum. `training` maps training lineage IDs to approved text;
+`tasks` maps held-out IDs to `{"prompt":"...","expected":"..."}`. Specify
+`training_steps_per_batch`, `max_input_tokens`, `max_new_tokens`,
+`recurrence_depth`, `budget_per_run` (input + output tokens), `seed`,
+`minimum_useful_effect`, and `max_prior_success_drop` before execution.
+The pinned Raven loss expects next-token labels already shifted. Its
+training recurrence receives explicit no-gradient and gradient depths,
+not the scalar inference setting. The study trains batch A on the frozen
+base, then resumes its immutable adapter for batch B. It checks in-place
+base hashes, seals batch and runtime provenance with safetensors, compares
+held-out results against the base and both adapters, and reloads the earlier
+revision and verifies a held-out continuation before ending. Prior retention
+reports use the prespecified drop tolerance. No result changes an active ref.
+
+### R04/R05 — Native journal evidence
+
+With `THEOREM_RUN_RESEARCH_STUDY=1`, the shipped reader loads
+`THEOREM_HG_R04_PLAN_JSON` or `THEOREM_HG_R05_PLAN_JSON`. Provision
+`THEOREM_PROTECTED_RESEARCH_NATIVE_ORIGIN` (HTTPS or literal-loopback HTTP),
+a private owner credential file at `THEOREM_PROTECTED_RESEARCH_TOKEN_FILE`,
+and a fresh private output directory. These are operator controls, not
+request parameters or import paths. The reader only issues authenticated
+GETs. The operator runs the already approved and separately capped workload
+on the native deployment; this reader cannot submit work or spend on models.
+
+Freeze the `arms`, independent `training_lineage_ids` and
+`holdout_lineage_ids`, the `tasks` with prompt, expected answer, and
+task_family, and the `assignments` before analysis. Each assignment maps
+lineage and arm to a distinct native run_id and exact tenant_id, deployment_id,
+harness_id, generation_ordinal, composition_digest, model_provider, and
+model_id. Plans declare the seed, foreground token bound `budget_per_run`,
+and `minimum_useful_effect`. R04 also requires `contrasts` and
+`primary_contrast`. The reader checks the durable start and completion
+events, scores complete output independently, and records journal digests,
+foreground usage, and observable cognition settlement/admission/use and
+adapter evidence. Missing evidence remains distinct from failure.
+
+These are **exploratory** measurements. The current native journal does not
+attest a pre-admitted disabled, slow, or equal-budget treatment, or a mounted
+neural adapter for each factorial arm. An admitted finding is not evidence
+that the primary used it. The read order does not randomize the execution
+of already-finished runs. R04/R05 can record a scoped contrast but do not
+pass the controlled-study gate until native execution binds the treatment,
+shared budget, model/adapter selection, and corresponding measured costs
+and latency. R06 stays explicitly optional and deferred because the shipped
+runtime has no scoped recurrent checkpoint/restore across snapshots.
 
 ### Protected native exact-text evaluator
 

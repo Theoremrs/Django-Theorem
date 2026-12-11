@@ -3,7 +3,8 @@ import os
 
 import pytest
 
-from apps.harness_generations.research.study import load_operator_study, run_matched_study
+from apps.harness_generations.research.runtime import load_operator_study
+from apps.harness_generations.research.study import run_matched_study
 
 
 def test_hg_r03_continual_adaptation_forgetting_and_restore():
@@ -14,6 +15,7 @@ def test_hg_r03_continual_adaptation_forgetting_and_restore():
         "batch_a_lineage_ids", "batch_b_lineage_ids", "prior_lineage_ids", "new_lineage_ids",
     ))
     assert all((a, b, prior, new)) and len(a | b | prior | new) == sum(map(len, (a, b, prior, new)))
+    assert len(prior) >= 2 and len(new) >= 2
     base = runtime.base_digest()
     first = runtime.train_immutable("batch_a", parent=None)
     second = runtime.train_immutable("batch_b", parent=first)
@@ -30,4 +32,11 @@ def test_hg_r03_continual_adaptation_forgetting_and_restore():
                 lineage, {"base": None, "first": first, "second": second}[arm], budget,
             ),
         )
+        if family == "prior":
+            regression = report["contrasts"]["second_vs_first"]["interval95"]
+            report["prior_retention_passed"] = (
+                regression is not None and report["missing_pairs"] == 0
+                and regression[0] >= -plan["max_prior_success_drop"]
+            )
         runtime.record(family, report)
+    assert runtime.restore_and_identify(first) == first

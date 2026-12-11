@@ -1,10 +1,6 @@
 """Executor and analysis for a protected, operator-preregistered matched study."""
 from dataclasses import asdict, dataclass
-from importlib import import_module
-import json
 import math
-import os
-from pathlib import Path
 import random
 from statistics import fmean
 
@@ -71,13 +67,3 @@ def run_matched_study(
             "runs": {lineage: {arm: asdict(result) for arm, result in row.items()}
                      for lineage, row in rows.items()},
             "supports_prespecified_effect": supported}
-
-
-def load_operator_study(study_id):
-    """Load only operator-owned plans/runtimes after the caller checks the live gate."""
-    path = Path(os.environ[f"THEOREM_{study_id}_PLAN_JSON"])
-    plan = json.loads(path.read_text(encoding="utf-8"))
-    module, sep, attr = os.environ["THEOREM_PROTECTED_RESEARCH_FACTORY"].partition(":")
-    if not sep:
-        raise ValueError("research factory must be an operator-installed module:attribute")
-    return plan, getattr(import_module(module), attr)(study_id, plan)
