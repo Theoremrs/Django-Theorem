@@ -35,3 +35,14 @@ python -m pytest -q apps/harness_generations/tests apps/harness_generations/rese
 ```
 
 Local broker/database tests do not certify deployed broker restart, hostile workload isolation, live optimizer spend, or Huginn efficacy. Runtime, live optimizer, and research gates retain their explicit operator prerequisites. Native assessment uses the separate signed report producer documented in `protected_report.py`; optimizer access carries no evaluator signing key.
+
+### Real worker and broker restart witness
+
+`HG-A36` has an opt-in process test. Point `DATABASE_URL` at a **disposable loopback PostgreSQL** server with permission to create a pytest test database. Install Valkey or Redis, or point `HG_A36_BROKER_SERVER` at its server executable.
+
+```bash
+THEOREM_RUN_HG_A36_PROCESS=1 python -m pytest -q \
+  apps/harness_generations/tests/test_hg_a36_process_recovery.py
+```
+
+The test creates a new broker with append-only persistence and a unique Celery queue in each case. It kills actual worker and broker processes, restarts each, and checks launch and immutable artifact counts against an independent, fsynced, nonbillable provider ledger. The cases stop before launch, after provider acceptance but before Django receives its token, after that same ambiguous acceptance followed by cancellation, and after a durable result checkpoint before artifact publication. No live provider, callback destination, deployment worker, or existing broker is used.
