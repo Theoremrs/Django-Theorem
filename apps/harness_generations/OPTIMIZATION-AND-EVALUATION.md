@@ -76,3 +76,31 @@ measure uncertainty over complete causal-lineage rows. An inconclusive or
 regressive study is a valid measurement, not an improvement. R06 runs only if
 the actual runtime supports and verifies scoped checkpoint/restore and
 revocation. No default GPU or persistent-state runtime is supplied.
+
+### Protected native exact-text evaluator
+
+Run the operator-only command `python manage.py assess_harness_exact_text
+--assessment <private-config.json> --signing-seed-file <private-seed.hex>
+--outbox <private-directory>`. The directory, corpus and signer are never
+mounted by optimizer workers. The configuration keys are `native_origin`,
+`binding` (deployment, tenant, harness and incumbent/candidate digest identities),
+`plan` (the existing paired-plan shape with `task_family: "exact_text"`), and
+`tasks` (lineage keys mapping to `{"prompt": "...", "expected": "..."}`).
+Native must configure the corresponding evaluator public key and
+`protected_trial_model_key`. Only the operator-selected direct loopback
+catalog model is admitted. Its listener is an independently provisioned
+nonbillable runtime, not a proxy to billable inference.
+
+The signer registers both task/scorer commitments before either side runs.
+It sends only the task to the native executor, checks each returned trial
+scope, and publishes a signed report with the two native run IDs per lineage.
+Native rechecks actual usage, latency, outcome, authority and exact correctness
+against immutable native records. Expected answers are revealed only to the
+trusted native report verifier, never the candidate/model or optimizer.
+Cost units are measured total tokens when provided, not currency. A refusal
+or ambiguous run leaves the slot claimed with no qualification. On a
+publication-only failure the exact report is replayed without new trials.
+
+This lane only executes supported tool-free foreground compositions. It is
+not evidence for effectful tasks, real model quality from a fixture provider,
+or paid/deployed operation.

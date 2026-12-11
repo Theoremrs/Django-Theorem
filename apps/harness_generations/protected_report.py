@@ -67,6 +67,7 @@ class TrialResult:
     correctness: bool
     cost_units: float | None = None
     latency_ms: int | None = None
+    run_id: str | None = None
 
     def validate(self, expected: TrialScope) -> None:
         if self.scope != expected:
@@ -155,6 +156,8 @@ def evaluate_and_publish(
     publish: Callable[[str, dict[str, str]], None],
     outbox: ReportOutbox,
     run_trial: Callable[[TrialScope, dict], TrialResult],
+    trial_manifest: dict[str, dict[str, str]] | None = None,
+    scorer_expected: dict[str, str] | None = None,
 ) -> None:
     """Register before running. A publish failure must raise; no optimizer data is trusted.
 
@@ -178,6 +181,8 @@ def evaluate_and_publish(
     frozen["training_lineage_ids"] = sorted(set(training))
     frozen_json = _json(frozen)
     plan_payload = {**wire, "plan": frozen}
+    if trial_manifest is not None:
+        plan_payload["trial_manifest"] = trial_manifest
     slot = hashlib.sha256(_json({**wire, "plan_id": frozen["plan_id"]}).encode()).hexdigest()
     publish("plan", _seal(key, "plan", plan_payload))
     pending = outbox.read(slot)
@@ -196,6 +201,7 @@ def evaluate_and_publish(
         return
     outbox.claim(slot)
     observations = []
+    trial_runs = {}
     for lineage in sorted(holdout):
         incumbent_scope = TrialScope(
             binding.deployment_id, binding.tenant_id, binding.harness_id, binding.incumbent,
@@ -209,9 +215,15 @@ def evaluate_and_publish(
         candidate = run_trial(candidate_scope, json.loads(frozen_json))
         candidate.validate(candidate_scope)
         observations.append(_observation(frozen, lineage, incumbent, candidate))
-    report = _seal(key, "report", {
-        **wire, "plan_id": frozen["plan_id"], "observations": observations,
-    })
+        if trial_manifest is not None:
+            if not incumbent.run_id or not candidate.run_id or incumbent.run_id == candidate.run_id:
+                raise ValueError("a protected pair requires two distinct native run receipts")
+            trial_runs[lineage] = {"incumbent": incumbent.run_id, "candidate": candidate.run_id}
+    report_payload = {**wire, "plan_id": frozen["plan_id"], "observations": observations}
+    if trial_manifest is not None:
+        report_payload["trial_runs"] = trial_runs
+        report_payload["scorer_expected"] = scorer_expected
+    report = _seal(key, "report", report_payload)
     outbox.write(slot, report)
     publish("report", report)
 
