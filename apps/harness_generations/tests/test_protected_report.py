@@ -109,3 +109,33 @@ def test_retry_republishes_exact_report_without_repeating_trials(tmp_path):
 
     evaluate_and_publish(binding, plan, key=key, publish=publish, run_trial=repeated, outbox=outbox)
     assert len(reports) == 2 and reports[0] == reports[1]
+
+
+@pytest.mark.parametrize(("holdout", "training"), [
+    ([], ["train"]),
+    (["duplicate", "duplicate"], []),
+    (["overlap"], ["overlap"]),
+])
+def test_plan_requires_nonempty_unique_disjoint_holdout(tmp_path, holdout, training):
+    binding = EvaluationBinding(
+        "deployment", "tenant", "harness",
+        Deployment(1, "sha256:" + "a" * 64),
+        Deployment(2, "sha256:" + "b" * 64),
+    )
+    plan = {
+        "plan_id": "invalid-holdout",
+        "task_family": "writing",
+        "model_binding_key": "example/model",
+        "holdout_lineage_ids": holdout,
+        "training_lineage_ids": training,
+    }
+
+    def should_not_run(*args):
+        pytest.fail("invalid plan must not publish or execute")
+
+    with pytest.raises(ValueError, match="unique independent"):
+        evaluate_and_publish(
+            binding, plan, key=Ed25519PrivateKey.generate(),
+            publish=should_not_run, run_trial=should_not_run, outbox=ReportOutbox(tmp_path),
+        )
+    assert list(tmp_path.iterdir()) == []
