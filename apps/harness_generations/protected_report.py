@@ -4,8 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import tempfile
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Callable
 from urllib.parse import quote
 
@@ -108,12 +111,49 @@ def _observation(plan: dict, lineage: str, incumbent: TrialResult, candidate: Tr
     }
 
 
+
+@dataclass(frozen=True)
+class ReportOutbox:
+    """Evaluator-private durable local volume, never mounted by optimizers."""
+    directory: Path
+
+    def _sync_directory(self) -> None:
+        descriptor = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def read(self, slot: str) -> dict[str, str] | None:
+        try:
+            return json.loads((self.directory / f"{slot}.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+
+    def claim(self, slot: str) -> None:
+        try:
+            fd = os.open(self.directory / f"{slot}.claim", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError as exc:
+            raise RuntimeError("trial execution is in progress or unresolved; reconcile before retrying") from exc
+        os.close(fd)
+        self._sync_directory()
+
+    def write(self, slot: str, envelope: dict[str, str]) -> None:
+        with tempfile.NamedTemporaryFile(dir=self.directory, mode="w", encoding="utf-8") as tmp:
+            tmp.write(_json(envelope))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.link(tmp.name, self.directory / f"{slot}.json")
+            self._sync_directory()
+
+
 def evaluate_and_publish(
     binding: EvaluationBinding,
     plan: dict,
     *,
     key: Ed25519PrivateKey,
     publish: Callable[[str, dict[str, str]], None],
+    outbox: ReportOutbox,
     run_trial: Callable[[TrialScope, dict], TrialResult],
 ) -> None:
     """Register before running. A publish failure must raise; no optimizer data is trusted.
@@ -134,7 +174,27 @@ def evaluate_and_publish(
             raise ValueError("invalid causal lineage list")
     if not holdout or len(holdout) != len(set(holdout)) or set(holdout) & set(training):
         raise ValueError("holdout must contain unique independent causal lineages")
-    publish("plan", _seal(key, "plan", {**wire, "plan": frozen}))
+    frozen["holdout_lineage_ids"] = sorted(holdout)
+    frozen["training_lineage_ids"] = sorted(set(training))
+    frozen_json = _json(frozen)
+    plan_payload = {**wire, "plan": frozen}
+    slot = hashlib.sha256(_json({**wire, "plan_id": frozen["plan_id"]}).encode()).hexdigest()
+    publish("plan", _seal(key, "plan", plan_payload))
+    pending = outbox.read(slot)
+    if pending is not None:
+        raw = pending["payload_utf8"]
+        key.public_key().verify(
+            bytes.fromhex(pending["signature_hex"]),
+            ("theorem.generations.evaluation-report/v1\n" + raw).encode(),
+        )
+        payload = json.loads(raw)
+        if any(payload.get(field) != value for field, value in wire.items()) or (
+            payload.get("plan_id") != frozen["plan_id"]
+        ):
+            raise ValueError("outbox report does not match the frozen plan scope")
+        publish("report", pending)
+        return
+    outbox.claim(slot)
     observations = []
     for lineage in sorted(holdout):
         incumbent_scope = TrialScope(
@@ -149,9 +209,11 @@ def evaluate_and_publish(
         candidate = run_trial(candidate_scope, json.loads(frozen_json))
         candidate.validate(candidate_scope)
         observations.append(_observation(frozen, lineage, incumbent, candidate))
-    publish("report", _seal(key, "report", {
+    report = _seal(key, "report", {
         **wire, "plan_id": frozen["plan_id"], "observations": observations,
-    }))
+    })
+    outbox.write(slot, report)
+    publish("report", report)
 
 
 class NativeEvaluationPublisher:

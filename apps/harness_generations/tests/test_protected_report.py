@@ -6,11 +6,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from apps.harness_generations.protected_report import (
-    Deployment, EvaluationBinding, TrialResult, evaluate_and_publish,
+    Deployment, EvaluationBinding, ReportOutbox, TrialResult, evaluate_and_publish,
 )
 
 
-def test_protected_report_plan_precedes_trials_and_regression_survives_signing():
+def test_protected_report_plan_precedes_trials_and_regression_survives_signing(tmp_path):
     key = Ed25519PrivateKey.generate()
     old = Deployment(ordinal=4, digest="sha256:" + "a" * 64)
     new = Deployment(ordinal=5, digest="sha256:" + "b" * 64)
@@ -36,7 +36,8 @@ def test_protected_report_plan_precedes_trials_and_regression_survives_signing()
         events.append(("trial", scope.revision))
         return TrialResult(scope, "success", True, scope.revision == old)
 
-    evaluate_and_publish(binding, plan, key=key, publish=publish, run_trial=run)
+    evaluate_and_publish(binding, plan, key=key, publish=publish, run_trial=run,
+                         outbox=ReportOutbox(tmp_path))
     assert [event[0] for event in events] == ["plan", "trial", "trial", "report"]
     report = events[-1][1]
     assert report["deployment_id"] == events[0][1]["deployment_id"] == "deployment"
@@ -48,8 +49,8 @@ def test_protected_report_plan_precedes_trials_and_regression_survives_signing()
 
     with pytest.raises(ValueError, match="deployment"):
         evaluate_and_publish(
-            binding, plan, key=key, publish=publish,
-            run_trial=lambda scope, *_: TrialResult(replace(scope, deployment_id="another"),
+            binding, {**plan, "plan_id": "scope-mismatch"}, key=key, publish=publish,
+            outbox=ReportOutbox(tmp_path), run_trial=lambda scope, *_: TrialResult(replace(scope, deployment_id="another"),
                                                     "success", True, True),
         )
     assert events[-1][0] == "plan"
@@ -77,3 +78,34 @@ def test_native_publisher_scopes_path_and_propagates_rejected_plan():
         publisher = NativeEvaluationPublisher(client, binding)
         with pytest.raises(httpx.HTTPStatusError):
             publisher("plan", {"payload_utf8": "example", "signature_hex": "signed"})
+
+
+def test_retry_republishes_exact_report_without_repeating_trials(tmp_path):
+    key = Ed25519PrivateKey.generate()
+    old = Deployment(4, "sha256:" + "a" * 64)
+    new = Deployment(5, "sha256:" + "b" * 64)
+    binding = EvaluationBinding("deployment", "tenant", "harness", old, new)
+    plan = {
+        "plan_id": "paid-study", "task_family": "coding", "model_binding_key": "example/model",
+        "holdout_lineage_ids": ["unseen"], "training_lineage_ids": [],
+    }
+    outbox = ReportOutbox(tmp_path)
+    reports = []
+
+    def publish(kind, envelope):
+        if kind == "report":
+            reports.append(envelope)
+            if len(reports) == 1:
+                raise ConnectionError("acknowledgment lost")
+
+    with pytest.raises(ConnectionError):
+        evaluate_and_publish(
+            binding, plan, key=key, publish=publish, outbox=outbox,
+            run_trial=lambda scope, _: TrialResult(scope, "success", True, True),
+        )
+
+    def repeated(*_):
+        pytest.fail("retry re-ran a protected trial")
+
+    evaluate_and_publish(binding, plan, key=key, publish=publish, run_trial=repeated, outbox=outbox)
+    assert len(reports) == 2 and reports[0] == reports[1]

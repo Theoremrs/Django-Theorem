@@ -13,7 +13,10 @@ Configure a deployment-specific Ed25519 private key in that service and pin its
 public key in the native deployment. Provide the exact deployment, tenant,
 harness and candidate/incumbent revisions, the preregistered plan, an
 authoritative trial runner, and a `NativeEvaluationPublisher` with the native
-origin. The publisher does not follow redirects. A non-committing plan response
+origin and a `ReportOutbox` rooted in an existing evaluator-private durable
+volume. The publisher does not follow redirects. A report lost after submission
+is retried byte for byte without rerunning trials. A claim without a sealed
+report requires evaluator reconciliation, not automatic repeat spending. A non-committing plan response
 prevents trial execution. The candidate's explicit authority and correctness
 gates are included even when they fail. A mismatched trial deployment or
 invalid incumbent baseline stops publication. The signatures are over the
