@@ -302,3 +302,27 @@ def run_sandboxed_evaluation(
         holdout_digest_after=holdout_digest,
         timed_out=any(v.code == "compute_budget_exceeded" for v in violations),
     )
+
+
+_OUTPUT_POLICY_LIMITS = {
+    "short_task_max_bytes": 262144,
+    "short_task_max_output_tokens": 4096,
+    "long_task_max_output_tokens": 4096,
+}
+
+
+def export_structural_output_policy(candidate_source: str, *, timeout_seconds: float) -> dict[str, int]:
+    """Read a declarative policy from the winning candidate without importing its code on the host."""
+    evaluator = f"""
+def evaluate(candidate, _):
+    policy = candidate.output_policy()
+    limits = {_OUTPUT_POLICY_LIMITS!r}
+    accepted = isinstance(policy, dict) and policy.keys() == limits.keys()
+    if accepted:
+        accepted = all(type(policy[key]) is int and 1 <= policy[key] <= cap for key, cap in limits.items())
+    return {{"score": 1 if accepted else 0, "metrics": {{"policy": policy}} if accepted else {{}}}}
+"""
+    result = run_sandboxed_evaluation(candidate_source, evaluator, {}, timeout_seconds=timeout_seconds)
+    if not result.qualified or result.score != 1:
+        raise ValueError("candidate did not export a bounded declarative output policy")
+    return result.metrics["policy"]

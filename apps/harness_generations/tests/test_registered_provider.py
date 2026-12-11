@@ -18,6 +18,9 @@ def test_registered_deterministic_workload_uses_production_task_without_spend(se
     settings.HARNESS_EVOLUTION_PROVIDER_FACTORY = ""
     settings.HARNESS_EVOLUTION_PROFILE_DIR = str(tmp_path)
     tenant = Tenant.objects.create(slug="register-evaluator", display_name="Registered evaluator")
+    events = b'[{"event_type":"RUN.CREATED"},{"event_type":"RUN.CLOSED"}]'
+    evidence_digest = sha256_prefixed(events)
+    (tmp_path / "journal.json").write_bytes(events)
     frozen = {
         "experiment_id": "exp-registered-test",
         "harness_id": "hrn-registered",
@@ -29,7 +32,7 @@ def test_registered_deterministic_workload_uses_production_task_without_spend(se
         "purpose": "hosted_structural_optimization",
         "locality": "hosted_control_plane",
         "budget_ceiling_units": 1.0,
-        "pinned_source_digests_json": {},
+        "pinned_source_digests_json": {"experience-a": evidence_digest.removeprefix("sha256:")},
     }
     job = HarnessExperimentJob.objects.create(
         tenant=tenant, callback_tenant_id=tenant.slug, incumbent_ordinal=1,
@@ -40,7 +43,10 @@ def test_registered_deterministic_workload_uses_production_task_without_spend(se
     profile = {
         **frozen, "tenant_id": tenant.slug, "incumbent_ordinal": 1,
         "component_id": "turn-instructions", "component_role": "turn-instructions",
-        "files": {"seed": {"path": "seed.txt", "sha256": sha256_prefixed(seed)}},
+        "files": {
+            "seed": {"path": "seed.txt", "sha256": sha256_prefixed(seed)},
+            "experience:experience-a": {"path": "journal.json", "sha256": evidence_digest},
+        },
     }
     (tmp_path / ("a" * 64 + ".json")).write_text(json.dumps(profile))
 
@@ -68,6 +74,9 @@ def test_registered_deterministic_workload_uses_production_task_without_spend(se
     assert artifact["component_id"] == "turn-instructions"
     assert artifact["replacement_text"] == "Check citations.\nKeep attribution."
     assert artifact["receipt"]["external_cost_units"] == 0.0
+    assert artifact["receipt"]["source_event_count"] == 2
+    assert "RUN.CREATED" not in str(artifact)
+    assert artifact["receipt"]["source_digests"] == frozen["pinned_source_digests_json"]
 
     run_experiment.apply(args=[str(job.pk)]).get()
     job.refresh_from_db()

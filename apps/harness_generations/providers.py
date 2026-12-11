@@ -20,6 +20,7 @@ from .contract import DSPY_PIN, GEPA_PIN, OPENEVOLVE_PIN, canonical_json_bytes, 
 from .gepa_worker import SemanticCorpusSplit, run_live_gepa, verify_installed_dspy_gepa_pins
 from .models import HarnessExperimentJob
 from .openevolve_adapter import run_live_openevolve, verify_installed_openevolve_pin
+from .sandbox import export_structural_output_policy
 from .worker import ProviderAcceptance, ProviderLaunchResult, record_provider_acceptance
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ class RegisteredOptimizerProvider:
     profile: dict
     inputs: dict[str, bytes]
     access: OptimizerAccess | None
+    source_event_count: int = 0
 
     def launch(self, job: HarnessExperimentJob) -> ProviderAcceptance:
         token = str(job.pk)
@@ -197,6 +199,7 @@ class RegisteredOptimizerProvider:
         return "semantic_instructions", "\n".join(unique), {
             "external_cost_units": 0.0,
             "removed_duplicate_lines": len(lines) - len(unique),
+            "source_event_count": self.source_event_count,
             "auto_activated": False,
         }
 
@@ -242,7 +245,10 @@ class RegisteredOptimizerProvider:
         best = next((c for c in receipt["population"] if c["id"] == receipt["best_program_id"]), None)
         if best is None:
             raise ValueError("structural optimization returned no sandbox-accepted candidate")
-        return "structural_source", best["source"], {
+        policy = export_structural_output_policy(
+            best["source"], timeout_seconds=float(self.profile.get("timeout_seconds", 2.0)),
+        )
+        return "structural_output_policy", canonical_json_bytes(policy).decode("utf-8"), {
             **receipt, "optimizer_config_digest": sha256_prefixed(self.access.openevolve_config),
         }
 
@@ -252,6 +258,31 @@ def _bounded_limit(profile: dict, name: str, maximum: int) -> int:
     if type(value) is not int or not 1 <= value <= maximum:
         raise ValueError(f"invalid registered {name}")
     return value
+
+
+def _validated_terminal_journal_count(job: HarnessExperimentJob, inputs: dict[str, bytes]) -> int:
+    sources = {
+        f"experience:{source_id}": f"sha256:{digest.removeprefix('sha256:')}"
+        for source_id, digest in job.pinned_source_digests_json.items()
+    }
+    if inputs.keys() != {"seed", *sources}:
+        raise ValueError("deterministic profile must contain exactly the frozen journal sources")
+    terminal = {"RUN.CLOSED", "RUN.FAILED", "RUN.CANCELLED"}
+    total_events = 0
+    for key, digest in sources.items():
+        raw = inputs[key]
+        if sha256_prefixed(raw) != digest:
+            raise ValueError("terminal journal does not match the frozen native source digest")
+        events = json.loads(raw)
+        if not isinstance(events, list) or not events or any(not isinstance(event, dict) for event in events):
+            raise ValueError("terminal journal must be a non-empty event array")
+        event_types = [event.get("event_type") for event in events]
+        if any(not isinstance(kind, str) for kind in event_types):
+            raise ValueError("terminal journal contains an invalid event type")
+        if event_types[-1] not in terminal or terminal.intersection(event_types[:-1]):
+            raise ValueError("terminal journal must end at the first terminal event")
+        total_events += len(event_types)
+    return total_events
 
 
 def registered_provider(job: HarnessExperimentJob) -> RegisteredOptimizerProvider | None:
@@ -268,13 +299,11 @@ def registered_provider(job: HarnessExperimentJob) -> RegisteredOptimizerProvide
         inputs = _load_inputs(root, profile["files"])
         optimizer = job.optimizer_pin
         access = None
+        source_event_count = 0
         if optimizer == DETERMINISTIC_PIN:
-            if (
-                job.pinned_source_digests_json
-                or job.evaluator_pin != DETERMINISTIC_EVALUATOR
-                or inputs.keys() != {"seed"}
-            ):
+            if job.evaluator_pin != DETERMINISTIC_EVALUATOR:
                 return None
+            source_event_count = _validated_terminal_journal_count(job, inputs)
         elif optimizer in {SEMANTIC_PIN, OPENEVOLVE_PIN}:
             if job.locality == "local_only":
                 return None  # live model traffic requires a separately authorized locality
@@ -288,6 +317,8 @@ def registered_provider(job: HarnessExperimentJob) -> RegisteredOptimizerProvide
             else:
                 if (
                     job.purpose != "hosted_structural_optimization"
+                    or profile["component_id"] != "turn-output-policy"
+                    or profile["component_role"] != "foreground-output-policy"
                     or not access.openevolve_config
                     or profile.get("optimizer_config_digest") != sha256_prefixed(access.openevolve_config)
                 ):
@@ -295,7 +326,7 @@ def registered_provider(job: HarnessExperimentJob) -> RegisteredOptimizerProvide
                 verify_installed_openevolve_pin()
         else:
             return None
-        return RegisteredOptimizerProvider(profile, inputs, access)
+        return RegisteredOptimizerProvider(profile, inputs, access, source_event_count)
     except FileNotFoundError:
         return None
     except (ValueError, TypeError, KeyError, OSError, RuntimeError, ImportError):

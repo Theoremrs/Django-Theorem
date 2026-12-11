@@ -113,3 +113,28 @@ def test_hg_a39_case_wire_excludes_expected_output_and_evaluator_source(settings
     assert result.qualified
     assert result.score == 0.0
     assert seen == [{"source": source, "method": "run_task", "args": (10,), "kwargs": {}}]
+
+
+def test_hg_a39_structural_export_only_accepts_the_native_policy_shape(settings, monkeypatch):
+    from apps.harness_generations.sandbox import export_structural_output_policy
+
+    settings.HARNESS_EVOLUTION_SANDBOX_IMAGE = "test/python@sha256:" + "a" * 64
+    settings.HARNESS_EVOLUTION_SANDBOX_SOCKET = "unix:///fixture/no-daemon.sock"
+    source = "def output_policy(): return None"
+    responses = iter([
+        {"short_task_max_bytes": 512, "short_task_max_output_tokens": 384, "long_task_max_output_tokens": 1024},
+        {"short_task_max_bytes": True, "short_task_max_output_tokens": 384, "long_task_max_output_tokens": 1024},
+        {"score": 999},
+    ])
+
+    def execute(self, request, deadline):
+        assert request == {"source": source, "method": "output_policy", "args": (), "kwargs": {}}
+        return next(responses)
+
+    monkeypatch.setattr(IsolatedPython, "execute", execute)
+    assert export_structural_output_policy(source, timeout_seconds=2.0) == {
+        "short_task_max_bytes": 512, "short_task_max_output_tokens": 384, "long_task_max_output_tokens": 1024,
+    }
+    for _ in range(2):
+        with pytest.raises(ValueError, match="bounded declarative output policy"):
+            export_structural_output_policy(source, timeout_seconds=2.0)
