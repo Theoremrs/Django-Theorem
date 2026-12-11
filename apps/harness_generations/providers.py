@@ -226,10 +226,14 @@ class RegisteredOptimizerProvider:
 
     def _structural(self) -> tuple[str, str, dict]:
         assert self.access is not None and self.access.openevolve_config is not None
+        timeout = float(self.profile.get("timeout_seconds", 2.0))
         with tempfile.TemporaryDirectory(prefix="theorem-hg-search-") as work:
             root = Path(work)
             initial, evaluator, config = root / "seed.py", root / "evaluation.py", root / "config.yaml"
             initial.write_bytes(self.inputs["seed"])
+            incumbent_policy = export_structural_output_policy(
+                initial.read_text(encoding="utf-8"), timeout_seconds=timeout,
+            )
             evaluator.write_bytes(self.inputs["search_evaluator"])
             config.write_bytes(self.access.openevolve_config)
             receipt = asyncio.run(run_live_openevolve(
@@ -240,16 +244,16 @@ class RegisteredOptimizerProvider:
                 output_dir=root / "population",
                 iterations=_bounded_limit(self.profile, "iterations", 50),
                 read_provider_cost=self.access.read_settled_cost,
-                timeout_seconds=float(self.profile.get("timeout_seconds", 2.0)),
+                timeout_seconds=timeout,
             ))
         best = next((c for c in receipt["population"] if c["id"] == receipt["best_program_id"]), None)
         if best is None:
             raise ValueError("structural optimization returned no sandbox-accepted candidate")
-        policy = export_structural_output_policy(
-            best["source"], timeout_seconds=float(self.profile.get("timeout_seconds", 2.0)),
-        )
+        policy = export_structural_output_policy(best["source"], timeout_seconds=timeout)
         return "structural_output_policy", canonical_json_bytes(policy).decode("utf-8"), {
-            **receipt, "optimizer_config_digest": sha256_prefixed(self.access.openevolve_config),
+            **receipt,
+            "incumbent_output_policy": incumbent_policy,
+            "optimizer_config_digest": sha256_prefixed(self.access.openevolve_config),
         }
 
 

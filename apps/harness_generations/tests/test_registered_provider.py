@@ -82,3 +82,59 @@ def test_registered_deterministic_workload_uses_production_task_without_spend(se
     job.refresh_from_db()
     assert job.launch_count == 1
     assert job.artifacts.count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_structural_receipt_binds_the_isolated_incumbent_before_search(settings, monkeypatch):
+    from apps.harness_generations import providers
+    from apps.harness_generations.sandbox import IsolatedPython
+    from apps.harness_generations.worker import execute_experiment_job
+
+    settings.HARNESS_EVOLUTION_SANDBOX_IMAGE = "test/python@sha256:" + "a" * 64
+    settings.HARNESS_EVOLUTION_SANDBOX_SOCKET = "unix:///fixture/no-daemon.sock"
+    tenant = Tenant.objects.create(slug="registered-structural", display_name="Structural fixture")
+    job = HarnessExperimentJob.objects.create(
+        tenant=tenant,
+        experiment_id="exp-structural",
+        idempotency_key="exp-structural",
+        harness_id="hrn-structural",
+        manifest_digest="sha256:" + "a" * 64,
+        incumbent_composition_digest="sha256:" + "b" * 64,
+        incumbent_ordinal=1,
+        objective_digest="sha256:" + "c" * 64,
+        evaluator_pin="structural-eval",
+        optimizer_pin=providers.OPENEVOLVE_PIN,
+        budget_ceiling_units=1,
+    )
+    before = {"short_task_max_bytes": 512, "short_task_max_output_tokens": 384, "long_task_max_output_tokens": 1024}
+    after = dict(before, short_task_max_output_tokens=128)
+    seed, winner = "# pinned baseline", "# evolved proposal"
+    flow = []
+
+    def case_call(self, request, deadline):
+        assert request["method"] == "output_policy"
+        flow.append(request["source"])
+        return {seed: before, winner: after}[request["source"]]
+
+    async def search(**arguments):
+        assert arguments["initial_program_path"].read_text() == seed
+        flow.append("optimizer")
+        return {
+            "best_program_id": "winner",
+            "population": [{"id": "winner", "source": winner}],
+            "external_cost_units": 0.0,
+        }
+
+    monkeypatch.setattr(IsolatedPython, "execute", case_call)
+    monkeypatch.setattr(providers, "run_live_openevolve", search)
+    provider = providers.RegisteredOptimizerProvider(
+        {"component_id": "turn-output-policy", "iterations": 2},
+        {"seed": seed.encode(), "search_evaluator": b"# fixture", "search_corpus": b"{}"},
+        providers.OptimizerAccess(str(job.pk), 1.0, {}, lambda: 0.0, openevolve_config=b"{}"),
+    )
+    completed = execute_experiment_job(str(job.pk), provider)
+    artifact = json.loads(bytes(completed.artifacts.get().payload_bytes))
+    assert flow == [seed, "optimizer", winner]
+    assert artifact["receipt"]["incumbent_output_policy"] == before
+    assert artifact["replacement_kind"] == "structural_output_policy"
+    assert json.loads(artifact["replacement_text"]) == after
