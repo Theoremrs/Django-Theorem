@@ -5,8 +5,10 @@ checkpoint/restart, and strictly env-gated live OpenEvolve execution.
 from __future__ import annotations
 
 import asyncio
+from importlib import import_module
 import os
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -106,22 +108,32 @@ def test_hg_a38_live_openevolve_gate():
     except LiveOptimizerUnavailableError as exc:
         pytest.fail(str(exc))
     assert version == "0.4.1"
-    cfg = os.environ.get("THEOREM_OPENEVOLVE_CONFIG_PATH")
-    if not cfg:
-        pytest.skip("THEOREM_OPENEVOLVE_CONFIG_PATH must point to an authorized OpenEvolve config")
-    res = asyncio.run(
-        run_live_openevolve(
-            initial_program_path=Path(os.environ["THEOREM_OPENEVOLVE_PROGRAM_PATH"]),
-            evaluator_path=Path(os.environ["THEOREM_OPENEVOLVE_EVALUATOR_PATH"]),
-            config_path=Path(cfg),
-            search_payload=json.loads(Path(os.environ["THEOREM_OPENEVOLVE_SEARCH_JSON"]).read_text()),
-            output_dir=Path(os.environ["THEOREM_OPENEVOLVE_OUTPUT_DIR"]),
-            read_provider_cost=lambda: None,
-            iterations=int(os.environ.get("THEOREM_OPENEVOLVE_ITERATIONS", "2")),
-        )
+    module, attr = os.environ["THEOREM_OPENEVOLVE_COST_READER"].split(":", 1)
+    read_provider_cost = getattr(import_module(module), attr)
+    output = Path(os.environ["THEOREM_OPENEVOLVE_OUTPUT_DIR"])
+    args = {
+        "initial_program_path": Path(os.environ["THEOREM_OPENEVOLVE_PROGRAM_PATH"]),
+        "evaluator_path": Path(os.environ["THEOREM_OPENEVOLVE_EVALUATOR_PATH"]),
+        "config_path": Path(os.environ["THEOREM_OPENEVOLVE_CONFIG_PATH"]),
+        "search_payload": json.loads(Path(os.environ["THEOREM_OPENEVOLVE_SEARCH_JSON"]).read_text()),
+        "output_dir": output,
+        "read_provider_cost": read_provider_cost,
+        "iterations": int(os.environ["THEOREM_OPENEVOLVE_ITERATIONS"]),
+    }
+    first = asyncio.run(run_live_openevolve(**args))
+    checkpoints = sorted(
+        (path for path in (output / "checkpoints").glob("checkpoint_*") if path.is_dir()),
+        key=lambda p: int(p.name.removeprefix("checkpoint_")),
     )
+    assert checkpoints, "the live run must save a real upstream checkpoint"
+    res = asyncio.run(run_live_openevolve(**args, checkpoint_path=checkpoints[-1]))
     assert res["optimizer_pin"] == OPENEVOLVE_PIN
-    assert res["population"]
+    assert {alt["id"] for alt in res["alternatives"]} == {"no_op", "remove"}
+    assert any(
+        program["source_digest"] != trial["initial_source_digest"] and program["parent_id"]
+        for trial in (first, res) for program in trial["population"]
+    ), "no accepted optimizer proposal"
+    assert math.isfinite(res["external_cost_units"]) and res["external_cost_units"] >= 0
     assert res["auto_activated"] is False
 
 

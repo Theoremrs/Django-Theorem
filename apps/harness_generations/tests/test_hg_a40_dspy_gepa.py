@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -95,6 +96,8 @@ def test_hg_a40_live_dspy_gepa_gate():
     )
     assert receipt.feedback_diagnostics_consumed > 0
     assert receipt.candidate_artifact["instructions"]
+    assert receipt.parent_program_digest != receipt.candidate_program_digest, "no semantic revision"
+    assert math.isfinite(receipt.external_cost_units) and receipt.external_cost_units >= 0
     assert not receipt.auto_activated
 
 

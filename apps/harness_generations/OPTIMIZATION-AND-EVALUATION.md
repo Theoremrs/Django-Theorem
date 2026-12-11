@@ -51,7 +51,11 @@ cost after execution. Unknown cost stays unknown.
   and reflection clients. Training and validation digests cover the actual
   records consumed, not just their declared IDs.
 
-HG-A38 and HG-A40 live gates are off by default. The pinned DSPy offline test
+HG-A38 and HG-A40 live gates are off by default. HG-A38 needs an approved
+checkpoint interval, trial iterations authorized for both the initial and
+resume runs, and `THEOREM_OPENEVOLVE_COST_READER=module:attribute` that returns
+the real provider usage cost for the isolated experiment. Both tests require a
+new proposal and measured cost before they pass. The pinned DSPy offline test
 can execute the real compile API with a fixture LM, but does not qualify
 provider calls, gain, or worker publication.
 
