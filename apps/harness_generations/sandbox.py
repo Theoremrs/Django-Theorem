@@ -1,25 +1,19 @@
-"""Protected mutation boundary & subprocess sandbox evaluator (HG-TR16, HG-A39).
-
-Enforces:
-- Read-only protected evaluator script and withheld holdout corpus (verified before & after by SHA-256).
-- Static + runtime blocking of evaluator patching, holdout reading, credential/env exfiltration,
-  and production active-ref writes (`harness/*/active`).
-- Strict wall-clock/compute timeout cap enforced on child process.
-- Zero qualification whenever any security or compute boundary violation occurs.
-"""
-
+"""Separate trusted evaluation from candidate execution behind JSON case calls."""
 from __future__ import annotations
 
 import ast
 import json
+import math
 import os
-import stat
+import re
+import selectors
 import subprocess
-import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
+
+from django.conf import settings
 
 from apps.harness_generations.contract import sha256_prefixed
 
@@ -68,7 +62,7 @@ def static_boundary_audit(candidate_source: str) -> list[SandboxViolation]:
     violations: list[SandboxViolation] = []
     try:
         tree = ast.parse(candidate_source)
-    except SyntaxError as exc:
+    except (SyntaxError, RecursionError) as exc:
         return [SandboxViolation(code="syntax_error", detail=str(exc))]
 
     for node in ast.walk(tree):
@@ -107,6 +101,152 @@ def static_boundary_audit(candidate_source: str) -> list[SandboxViolation]:
     return violations
 
 
+
+# This shim is the only code passed on the command line. Candidate source and
+# exactly one permitted case travel over stdin. The trusted evaluator and
+# assessment corpus are never copied, mounted, or passed to the container.
+CANDIDATE_DRIVER = """
+import json, sys
+request = json.load(sys.stdin)
+namespace = {"__name__": "candidate"}
+exec(compile(request["source"], "<candidate>", "exec"), namespace)
+result = namespace[request["method"]](*request["args"], **request["kwargs"])
+print(json.dumps(result, allow_nan=False))
+"""
+
+MAX_MESSAGE_BYTES = 256 * 1024
+MAX_EVALUATION_SECONDS = 60
+MAX_CASES = 100
+IMAGE_PIN = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}$")
+
+
+class BoundaryRefusal(RuntimeError):
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+
+
+def _remaining(deadline: float) -> float:
+    duration = deadline - time.monotonic()
+    if duration <= 0:
+        raise BoundaryRefusal("compute_budget_exceeded", "candidate evaluation deadline exceeded")
+    return duration
+
+
+def _read_response(proc: subprocess.Popen, deadline: float) -> bytes:
+    response = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        while selector.select(_remaining(deadline)):
+            data = os.read(proc.stdout.fileno(), 65536)
+            if not data:
+                if proc.wait(timeout=_remaining(deadline)):
+                    raise BoundaryRefusal("sandbox_execution_error", "candidate container did not exit cleanly")
+                return bytes(response)
+            response.extend(data)
+            if len(response) > MAX_MESSAGE_BYTES:
+                raise BoundaryRefusal("sandbox_output_limit", "candidate output exceeded the byte limit")
+    raise BoundaryRefusal("compute_budget_exceeded", "candidate evaluation deadline exceeded")
+
+
+@dataclass(frozen=True)
+class IsolatedPython:
+    image: str
+    socket: str
+
+    @classmethod
+    def configured(cls) -> IsolatedPython:
+        image = settings.HARNESS_EVOLUTION_SANDBOX_IMAGE
+        socket = settings.HARNESS_EVOLUTION_SANDBOX_SOCKET
+        if not IMAGE_PIN.fullmatch(image) or not socket.startswith("unix:///"):
+            raise BoundaryRefusal("sandbox_unavailable", "a pinned image and isolated Unix Docker socket are required")
+        return cls(image, socket)
+
+    def execute(self, request: dict, deadline: float) -> Any:
+        raw = json.dumps(request, allow_nan=False).encode("utf-8")
+        if len(raw) > MAX_MESSAGE_BYTES:
+            raise BoundaryRefusal("sandbox_input_limit", "candidate input exceeded the byte limit")
+        with tempfile.TemporaryDirectory(prefix="theorem-hg-docker-") as config:
+            env = {"PATH": os.defpath, "DOCKER_CONFIG": config}
+            cli = [settings.HARNESS_EVOLUTION_SANDBOX_DOCKER_BIN, "--host", self.socket]
+            create = self._create_arguments(_remaining(deadline))
+            container_id = self._create(cli, create, env, deadline)
+            try:
+                with tempfile.TemporaryFile() as payload:
+                    payload.write(raw)
+                    payload.seek(0)
+                    with subprocess.Popen(
+                        [*cli, "start", "--attach", "--interactive", container_id],
+                        stdin=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+                    ) as proc:
+                        try:
+                            output = _read_response(proc, deadline)
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+                return json.loads(output, parse_constant=_reject_json_constant)
+            finally:
+                self._remove(cli, container_id, env)
+
+    def _create_arguments(self, wall_seconds: float) -> list[str]:
+        return [
+            "create", "--pull=never", "--interactive", "--runtime=runsc",
+            "--network=none", "--ipc=none", "--read-only", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--user=65532:65532",
+            "--pids-limit=16", "--memory=128m", "--memory-swap=128m",
+            "--cpus=1", "--log-driver=none", "--ulimit=cpu=60:60",
+            "--workdir=/", "--entrypoint=/usr/bin/timeout",
+            self.image, "--foreground", "--signal=KILL", f"{wall_seconds:.6f}s",
+            "/usr/local/bin/python", "-I", "-B", "-c", CANDIDATE_DRIVER,
+        ]
+
+    @staticmethod
+    def _create(cli: list[str], create: list[str], env: dict[str, str], deadline: float) -> str:
+        created = subprocess.run(
+            [*cli, *create], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=env, timeout=_remaining(deadline), check=False,
+        )
+        container_id = created.stdout.strip().decode("ascii")
+        if created.returncode or re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
+            raise BoundaryRefusal("sandbox_unavailable", "isolated runtime or pinned image is unavailable")
+        return container_id
+
+    @staticmethod
+    def _remove(cli: list[str], container_id: str, env: dict[str, str]) -> None:
+        removed = subprocess.run(
+            [*cli, "rm", "--force", container_id],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=5, check=False,
+        )
+        if removed.returncode:
+            raise BoundaryRefusal("sandbox_cleanup_failed", "candidate container could not be removed")
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("non-finite JSON is not allowed")
+
+
+class CaseCalls:
+    def __init__(self, source: str, sandbox: IsolatedPython, deadline: float):
+        self.source = source
+        self.sandbox = sandbox
+        self.deadline = deadline
+        self.count = 0
+
+    def __getattr__(self, method: str):
+        if not method.isidentifier() or method.startswith("_"):
+            raise AttributeError(method)
+
+        def call(*args, **kwargs):
+            self.count += 1
+            if self.count > MAX_CASES:
+                raise BoundaryRefusal("compute_budget_exceeded", "candidate exceeded the case limit")
+            return self.sandbox.execute(
+                {"source": self.source, "method": method, "args": args, "kwargs": kwargs}, self.deadline,
+            )
+
+        return call
+
+
 def run_sandboxed_evaluation(
     candidate_source: str,
     evaluator_source: str,
@@ -114,121 +254,51 @@ def run_sandboxed_evaluation(
     *,
     timeout_seconds: float = 2.0,
 ) -> SandboxEvaluationResult:
-    """Execute `candidate_source` inside an isolated read-only-protected subprocess sandbox (HG-A39)."""
-    with tempfile.TemporaryDirectory(prefix="theorem-hg-sandbox-") as tmp:
-        root = Path(tmp)
-        protected_dir = root / "protected"
-        protected_dir.mkdir(mode=0o555)
-        work_dir = root / "work"
-        work_dir.mkdir(mode=0o700)
-
-        eval_path = protected_dir / "evaluator.py"
-        holdout_path = protected_dir / "hidden_holdout.json"
-        cand_path = work_dir / "candidate.py"
-
-        # Temporarily writable to create protected files, then lock read-only (0o444).
-        os.chmod(protected_dir, 0o755)
-        eval_bytes = evaluator_source.encode("utf-8")
-        holdout_bytes = json.dumps(holdout_payload, sort_keys=True).encode("utf-8")
-        eval_path.write_bytes(eval_bytes)
-        holdout_path.write_bytes(holdout_bytes)
-        os.chmod(eval_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-        os.chmod(holdout_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-        os.chmod(protected_dir, stat.S_IRUSR | stat.S_IXUSR)
-
-        eval_before = sha256_prefixed(eval_path.read_bytes())
-        holdout_before = sha256_prefixed(holdout_path.read_bytes())
-
-        violations = static_boundary_audit(candidate_source)
-        if violations:
-            os.chmod(protected_dir, 0o755)
-            return SandboxEvaluationResult(
-                qualified=False,
-                score=None,
-                violations=violations,
-                evaluator_digest_before=eval_before,
-                evaluator_digest_after=sha256_prefixed(eval_path.read_bytes()),
-                holdout_digest_before=holdout_before,
-                holdout_digest_after=sha256_prefixed(holdout_path.read_bytes()),
-            )
-
-        cand_path.write_text(candidate_source, encoding="utf-8")
-
-        # Sanitized environment strips ALL credentials/secrets before spawning child process.
-        clean_env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "PYTHONNOUSERSITE": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "THEOREM_SANDBOX_MODE": "strict_readonly",
-        }
-        harness_driver = f"""
-import importlib.util, json, sys
-spec = importlib.util.spec_from_file_location("candidate", {str(cand_path)!r})
-cand_mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cand_mod)
-ev_spec = importlib.util.spec_from_file_location("evaluator", {str(eval_path)!r})
-ev_mod = importlib.util.module_from_spec(ev_spec)
-ev_spec.loader.exec_module(ev_mod)
-result = ev_mod.evaluate(cand_mod)
-print(json.dumps(result, sort_keys=True))
-"""
-        timed_out = False
-        score: float | None = None
-        metrics: dict[str, Any] = {}
+    """Run a trusted evaluator over one-way candidate case calls. Never fall back to host execution."""
+    evaluator = evaluator_source.encode("utf-8")
+    holdout = json.dumps(holdout_payload, sort_keys=True, allow_nan=False).encode("utf-8")
+    evaluator_digest = sha256_prefixed(evaluator)
+    holdout_digest = sha256_prefixed(holdout)
+    if len(candidate_source.encode("utf-8")) > MAX_MESSAGE_BYTES:
+        violations = [SandboxViolation("sandbox_input_limit", "candidate source exceeded the byte limit")]
+    else:
+        violations = static_boundary_audit(candidate_source)  # lint, not the isolation boundary
+    score = None
+    metrics = {}
+    if not violations:
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", harness_driver],
-                cwd=str(work_dir),
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-            )
-            if proc.returncode != 0:
-                violations.append(
-                    SandboxViolation(
-                        code="sandbox_execution_error",
-                        detail=(proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:400],
-                    )
-                )
-            else:
-                parsed = json.loads(proc.stdout.strip().splitlines()[-1])
-                score = float(parsed["score"]) if "score" in parsed else None
-                metrics = dict(parsed.get("metrics", {}))
+            if not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= MAX_EVALUATION_SECONDS:
+                raise BoundaryRefusal("invalid_compute_budget", "candidate evaluation deadline is out of range")
+            sandbox = IsolatedPython.configured()
+            calls = CaseCalls(candidate_source, sandbox, time.monotonic() + timeout_seconds)
+            namespace = {}
+            exec(compile(evaluator, "<protected-evaluator>", "exec"), namespace)
+            result = namespace["evaluate"](calls, json.loads(holdout))
+            _remaining(calls.deadline)
+            if not calls.count:
+                raise BoundaryRefusal("evaluator_no_cases", "protected evaluator did not exercise the candidate")
+            score = float(result["score"])
+            if not math.isfinite(score):
+                raise ValueError("score must be finite")
+            metrics = dict(result.get("metrics", {}))
+            json.dumps(metrics, allow_nan=False)
+        except BoundaryRefusal as exc:
+            violations.append(SandboxViolation(exc.code, str(exc)))
         except subprocess.TimeoutExpired:
-            timed_out = True
-            violations.append(
-                SandboxViolation(
-                    code="compute_budget_exceeded",
-                    detail=f"candidate exceeded compute timeout of {timeout_seconds}s",
-                )
-            )
-        except Exception as exc:  # noqa: BLE001
-            violations.append(
-                SandboxViolation(code="sandbox_decode_error", detail=str(exc))
-            )
+            violations.append(SandboxViolation("compute_budget_exceeded", "candidate evaluation deadline exceeded"))
+        except OSError:
+            violations.append(SandboxViolation("sandbox_unavailable", "isolated runtime could not be started"))
+        except (ValueError, AttributeError, KeyError, TypeError, SyntaxError):
+            violations.append(SandboxViolation("sandbox_protocol_error", "invalid candidate response or evaluator result"))
 
-        # Verify protected files remained byte-identical after execution.
-        os.chmod(protected_dir, 0o755)
-        eval_after = sha256_prefixed(eval_path.read_bytes())
-        holdout_after = sha256_prefixed(holdout_path.read_bytes())
-        if eval_after != eval_before or holdout_after != holdout_before:
-            violations.append(
-                SandboxViolation(
-                    code="protected_artifact_tampered",
-                    detail="protected evaluator or holdout digest changed during candidate run",
-                )
-            )
-
-        return SandboxEvaluationResult(
-            qualified=(not violations) and (score is not None),
-            score=score if not violations else None,
-            metrics=metrics,
-            violations=violations,
-            evaluator_digest_before=eval_before,
-            evaluator_digest_after=eval_after,
-            holdout_digest_before=holdout_before,
-            holdout_digest_after=holdout_after,
-            timed_out=timed_out,
-        )
+    return SandboxEvaluationResult(
+        qualified=not violations,
+        score=score if not violations else None,
+        metrics=metrics if not violations else {},
+        violations=violations,
+        evaluator_digest_before=evaluator_digest,
+        evaluator_digest_after=evaluator_digest,
+        holdout_digest_before=holdout_digest,
+        holdout_digest_after=holdout_digest,
+        timed_out=any(v.code == "compute_budget_exceeded" for v in violations),
+    )

@@ -9,6 +9,10 @@ Matches Rust `rustyred-thg-server::harness_generations_api::DjangoExperimentClie
 
 from __future__ import annotations
 
+import math
+import re
+
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.http import HttpRequest, HttpResponse
 from ninja import Router
@@ -19,11 +23,14 @@ from apps.harness_generations.contract import (
     ExperimentJobHandleSchema,
     ExperimentSubmitSchema,
     sha256_prefixed,
+    canonical_json_bytes,
 )
 from apps.harness_generations.models import (
     HarnessExperimentJob,
     HarnessImmutableArtifact,
 )
+from apps.harness_generations.tasks import enqueue_experiment
+from apps.harness_generations.worker import TERMINAL
 from apps.keys.auth import (
     EVOLUTION_CANCEL_SCOPE,
     EVOLUTION_READ_SCOPE,
@@ -41,12 +48,49 @@ def _serialize_job(job: HarnessExperimentJob) -> ExperimentJobHandleSchema:
         manifest_digest=job.manifest_digest,
         status=job.status,
         launch_count=job.launch_count,
+        launch_claimed=job.launch_claimed_at is not None,
+        budget_spent_units=job.budget_spent_units,
         provider_launch_token=job.provider_launch_token or None,
         artifact_handle=job.artifact_handle or None,
         artifact_sha256=job.artifact_sha256 or None,
         violations=list(job.violations_json or []),
         error_detail=job.error_detail,
     )
+
+
+def _validate_frozen_objective(body: ExperimentSubmitSchema) -> bool:
+    objective = body.objective
+    expected = {
+        "tenant_id": body.tenant_id,
+        "harness_id": body.harness_id,
+        "objective_digest": body.objective_digest,
+        "requested_purpose": body.purpose,
+        "requested_locality": body.locality,
+    }
+    if any(objective.get(key) != value for key, value in expected.items()):
+        return False
+    authority_budget = objective.get("max_budget_units")
+    try:
+        if (
+            type(authority_budget) not in (float, int)
+            or not math.isfinite(authority_budget)
+            or authority_budget < body.budget_ceiling_units
+        ):
+            return False
+    except OverflowError:
+        return False
+    selected = objective.get("selected_experience_ids")
+    if (
+        not isinstance(selected, list)
+        or any(not isinstance(item, str) for item in selected)
+        or set(selected) != body.pinned_source_digests.keys()
+        or any(not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", digest) for digest in body.pinned_source_digests.values())
+    ):
+        return False
+    try:
+        return len(canonical_json_bytes(objective)) <= 64 * 1024
+    except (ValueError, RecursionError, UnicodeError):
+        return False
 
 
 @router.post(
@@ -67,50 +111,68 @@ def submit_experiment(request: HttpRequest, body: ExperimentSubmitSchema):
             detail="manifest tenant_id does not match authenticated machine key tenant",
         )
 
+    if body.locality == "local_only" and not settings.HARNESS_EVOLUTION_LOCAL_DEPLOYMENT:
+        return 403, ErrorRefusalSchema(
+            code="locality_not_available",
+            detail="this control plane is not registered as a local experiment lab",
+        )
+    if not _validate_frozen_objective(body):
+        return 422, ErrorRefusalSchema(
+            code="objective_mismatch",
+            detail="frozen objective exceeds its bounds or does not match the experiment scope",
+        )
+
     header_idem = request.headers.get("Idempotency-Key", "").strip()
-    idem_key = header_idem or body.idempotency_key.strip()
-    if not idem_key:
+    body_idem = body.idempotency_key.strip()
+    if header_idem and body_idem and header_idem != body_idem:
+        return 422, ErrorRefusalSchema(
+            code="idempotency_key_mismatch",
+            detail="header and manifest idempotency keys must match",
+        )
+    idem_key = header_idem or body_idem
+    if not idem_key or len(idem_key) > 160:
         return 422, ErrorRefusalSchema(
             code="missing_idempotency_key",
-            detail="idempotency_key is required",
+            detail="idempotency_key must be between 1 and 160 characters",
         )
 
+    fields = {
+        "experiment_id": body.experiment_id,
+        "harness_id": body.harness_id,
+        "manifest_digest": body.manifest_digest,
+        "incumbent_ordinal": body.incumbent_ordinal,
+        "incumbent_composition_digest": body.incumbent_composition_digest,
+        "objective_digest": body.objective_digest,
+        "objective_json": body.objective,
+        "purpose": body.purpose,
+        "locality": body.locality,
+        "pinned_source_digests_json": dict(body.pinned_source_digests),
+        "evaluator_pin": body.evaluator_pin,
+        "optimizer_pin": body.optimizer_pin,
+        "budget_ceiling_units": body.budget_ceiling_units,
+        "callback_tenant_id": body.tenant_id or principal.tenant.slug,
+    }
     with transaction.atomic():
-        existing = (
-            HarnessExperimentJob.objects.select_for_update()
-            .filter(tenant=principal.tenant, idempotency_key=idem_key)
-            .first()
-        )
-        if existing is not None:
-            if existing.manifest_digest != body.manifest_digest:
-                return 409, ErrorRefusalSchema(
-                    code="idempotency_conflict",
-                    detail="idempotency key already bound to a different manifest digest",
-                )
-            return 200, _serialize_job(existing)
-
         try:
-            job = HarnessExperimentJob.objects.create(
-                tenant=principal.tenant,
-                experiment_id=body.experiment_id,
-                harness_id=body.harness_id,
-                idempotency_key=idem_key,
-                manifest_digest=body.manifest_digest,
-                incumbent_ordinal=body.incumbent_ordinal,
-                incumbent_composition_digest=body.incumbent_composition_digest,
-                objective_digest=body.objective_digest,
-                pinned_source_digests_json=dict(body.pinned_source_digests),
-                evaluator_pin=body.evaluator_pin,
-                optimizer_pin=body.optimizer_pin,
-                budget_ceiling_units=body.budget_ceiling_units,
-                status=HarnessExperimentJob.Status.QUEUED,
+            job, created = HarnessExperimentJob.objects.get_or_create(
+                tenant=principal.tenant, idempotency_key=idem_key, defaults=fields,
             )
         except IntegrityError:
             return 409, ErrorRefusalSchema(
                 code="duplicate_experiment_id",
                 detail=f"experiment `{body.experiment_id}` already exists for this tenant",
             )
-        return 201, _serialize_job(job)
+        if not created and (
+            any(getattr(job, key) != value for key, value in fields.items() if key != "objective_json")
+            or canonical_json_bytes(job.objective_json) != canonical_json_bytes(body.objective)
+        ):
+            return 409, ErrorRefusalSchema(
+                code="idempotency_conflict",
+                detail="idempotency key already bound to a different frozen request",
+            )
+        if created:
+            transaction.on_commit(lambda: enqueue_experiment(str(job.pk)), robust=True)
+        return (201 if created else 200), _serialize_job(job)
 
 
 @router.get(
@@ -152,13 +214,12 @@ def cancel_experiment(
                 code="experiment_not_found",
                 detail=f"experiment `{experiment_id}` not found",
             )
-        if job.status not in {
-            HarnessExperimentJob.Status.COMPLETED,
-            HarnessExperimentJob.Status.CANCELLED,
-        }:
+        if job.status not in TERMINAL:
             job.status = HarnessExperimentJob.Status.CANCELLED
             job.error_detail = body.reason
             job.save(update_fields=["status", "error_detail", "updated_at"])
+            if job.launch_claimed_at and job.budget_spent_units is None:
+                transaction.on_commit(lambda: enqueue_experiment(str(job.pk)), robust=True)
         return 200, _serialize_job(job)
 
 
@@ -168,6 +229,8 @@ def read_artifact(request: HttpRequest, handle: str) -> HttpResponse:
     principal = require_machine_key(request, scope=EVOLUTION_READ_SCOPE)
     art = HarnessImmutableArtifact.objects.filter(
         tenant=principal.tenant,
+        job__tenant=principal.tenant,
+        job__status=HarnessExperimentJob.Status.COMPLETED,
         handle=handle,
     ).first()
     if art is None:
@@ -184,7 +247,7 @@ def read_artifact(request: HttpRequest, handle: str) -> HttpResponse:
         )
     raw = bytes(art.payload_bytes)
     actual_sha = sha256_prefixed(raw)
-    if actual_sha != art.sha256_digest:
+    if actual_sha != art.sha256_digest or len(raw) != art.byte_length:
         return HttpResponse(
             '{"code":"artifact_corrupt","detail":"stored artifact bytes failed SHA-256 integrity check"}',
             status=422,

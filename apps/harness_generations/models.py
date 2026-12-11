@@ -18,6 +18,7 @@ class HarnessExperimentJob(models.Model):
 
     class Status(models.TextChoices):
         QUEUED = "queued", "Queued"
+        LAUNCH_OUTCOME_UNKNOWN = "launch_outcome_unknown", "Launch Outcome Unknown"
         LAUNCHING = "launching", "Launching"
         LAUNCH_ACCEPTED_UNACKED = "launch_accepted_unacked", "Launch Accepted (Unacknowledged)"
         RUNNING = "running", "Running"
@@ -40,17 +41,25 @@ class HarnessExperimentJob(models.Model):
     manifest_digest = models.CharField(max_length=128)
     incumbent_ordinal = models.PositiveBigIntegerField()
     incumbent_composition_digest = models.CharField(max_length=128)
+    objective_json = models.JSONField(default=dict, blank=True)
+    purpose = models.CharField(max_length=64, blank=True, default="")
+    locality = models.CharField(max_length=64, blank=True, default="")
     objective_digest = models.CharField(max_length=128)
     pinned_source_digests_json = models.JSONField(default=dict, blank=True)
     evaluator_pin = models.CharField(max_length=160)
     optimizer_pin = models.CharField(max_length=160)
     budget_ceiling_units = models.FloatField()
-    budget_spent_units = models.FloatField(default=0.0)
+    budget_spent_units = models.FloatField(null=True, blank=True)
     status = models.CharField(
         max_length=32, choices=Status.choices, default=Status.QUEUED
     )
+    launch_claimed_at = models.DateTimeField(null=True, blank=True)
     launch_count = models.PositiveIntegerField(default=0)
     provider_launch_token = models.CharField(max_length=160, blank=True, default="")
+    callback_tenant_id = models.CharField(max_length=160, blank=True, default="")
+    callback_delivered_at = models.DateTimeField(null=True, blank=True)
+    callback_retry_after = models.DateTimeField(null=True, blank=True)
+    dispatch_retry_after = models.DateTimeField(null=True, blank=True)
     artifact_handle = models.CharField(max_length=160, blank=True, default="")
     artifact_sha256 = models.CharField(max_length=128, blank=True, default="")
     checkpoint_json = models.JSONField(default=dict, blank=True)

@@ -1,15 +1,33 @@
-# `apps.harness_generations` — Harness Generations 1.0 Evolution Lab
+# Harness Generations Evolution Lab
 
-Control-plane service for **SPEC-THEOREM-HARNESS-GENERATIONS-1.0** (`HG-TR15`–`HG-TR20`, `HG-A35`–`HG-A40`, `HG-R01`–`HG-R06`).
+Django owns tenant-scoped experiment jobs and immutable candidate artifact readback. It does not attest protected assessments or write Theorem's active generation refs as part of an optimizer run. Candidates remain proposals until independently admitted and qualified by Theorem's native owner.
 
-## Responsibilities and boundaries
+## Experiment and worker contract
 
-- **Authenticated experiment intake (`/api/v1/harness-generations/experiments/`)**: Machine-key scoped (`evolution:submit`, `evolution:read`, `evolution:cancel`) idempotent manifest submission matching Rust's `rustyred-thg-server::harness_generations_api::DjangoExperimentClient`.
-- **Immutable artifacts (`/api/v1/harness-generations/artifacts/{handle}/`)**: Content-addressed SHA-256 readback verification; refuses tampered, quarantined, or cross-tenant reads.
-- **No direct active-ref writes**: Django never writes Theorem's active generation refs (`harness/<tenant>/<id>/active`); results return via signed candidate artifacts verified independently by Theorem's native owner.
-- **Crash-safe worker (`worker.py`)**: Persists `provider_launch_token` and `LAUNCH_ACCEPTED_UNACKED` atomically so crashes before launch, after accepted launch before ack, and before publication never trigger a duplicate billable provider launch (`HG-A36`).
-- **Protected sandbox (`sandbox.py`)**: Executes candidates in an isolated directory with read-only evaluator & holdout files verified before/after by SHA-256, stripped credentials, AST boundary checks, and compute timeout caps (`HG-A39`).
-- **Pinned upstream adapters**:
-  - `openevolve_adapter.py`: Pinned to `openevolve==0.4.1` (`HG-A38`).
-  - `gepa_worker.py`: Pinned to `dspy==3.5.0` + `gepa==0.1.4` (`HG-A40`).
-- **Research qualification harnesses (`research/`)**: Strictly env-gated (`THEOREM_RUN_HUGINN_LIVE=1`, `THEOREM_RUN_HUGINN_LORA=1`, `THEOREM_RUN_RESEARCH_STUDY=1`) suites for `HG-R01`–`HG-R06` pinned to `tomg-group-umd/huginn-0125` (`bb6621b65e90b6a4b9b29ef88dc83866d450470c`). Never mock GPU/live-model passes.
+Machine keys for submission, status and cancellation need `evolution:submit`, `evolution:read` and `evolution:cancel`, respectively. The submission binds the authenticated tenant and a frozen objective, purpose, locality, incumbent, source digests, evaluator and optimizer pins, and budget. A repeated idempotency key returns the original job only when the frozen request is unchanged. A control plane refuses `local_only` by default. Set `HARNESS_EVOLUTION_LOCAL_DEPLOYMENT=true` only on a lab deployed on the authorized local machine.
+
+Celery Beat sweeps committed jobs and undelivered callbacks. Run the experiment consumer on a dedicated trusted runner with `celery -A theorem_control worker -Q harness.evolution`. The default worker should still consume `celery` for reconciliation and completion callbacks. Use a shared broker in a multi-process deployment. A durable database claim precedes the only provider submission; a missing response becomes `launch_outcome_unknown` and does not authorize a replacement. Reconcile from provider evidence keyed by the Django job UUID only. With a provider token, poll the original launch. Missing settlement cost stays null, not zero. Cancelling stops candidate publication, but does not claim that provider allocation or charges were reversed.
+
+Django serves completed artifacts at `/api/v1/harness-generations/artifacts/{handle}/` with verified exact bytes and `X-Artifact-Sha256`. The completed artifact must belong to the authenticated job tenant. After publication, `HARNESS_EVOLUTION_CALLBACKS` configures a JSON object keyed by tenant ID, with `base_url` and `secret` entries or separate entries by locality. Delivery signs the compact JSON HMAC-SHA256 v2 tenant, harness, experiment, manifest, handle and digest tuple. HTTPS is required except for numeric loopback qualification. The callback carries only an artifact reference and signature. Rust must read the artifact back and revalidate current consent and incumbent before creating an unadopted candidate. Failure to acknowledge the callback does not alter the artifact or trigger another optimizer launch.
+
+## Registered optimizer provider
+
+Set `HARNESS_EVOLUTION_PROFILE_DIR` on the submitting service and workers. Only operators write that directory. Each `<manifest SHA-256 hex>.json` profile must name the exact `tenant_id`, `experiment_id`, `harness_id`, `manifest_digest`, `objective_digest`, `incumbent_ordinal`, `incumbent_composition_digest`, `purpose`, `locality`, `evaluator_pin`, `optimizer_pin`, `budget_ceiling_units`, and `pinned_source_digests_json` of the frozen job. Set `component_id` and `component_role` to the approved target. The `files` object maps each input name to an operator-provided relative `path` and prefixed `sha256`. Files outside the profile root and files whose bytes changed are refused. Profiles never contain candidate-writable files or checkout credentials.
+
+- `theorem.deterministic-text/v1` with `theorem.duplicate-instructions/v1` accepts a synthetic, pinned `seed` text and no private experience. It removes repeated instruction lines with no external spend. This is a control-plane fixture, not a live optimizer or efficacy result.
+- `dspy==3.5.0+gepa==0.1.4` accepts a `seed` and separately pinned `search_corpus` containing permitted `training_lineages`, `validation_lineages`, assessment lineage IDs, and examples. It uses `max_metric_calls` and `random_seed` from the profile. Never stage withheld assessment examples in the optimizer profile.
+- `openevolve==0.4.1` accepts a `seed`, `search_evaluator`, and `search_corpus` with bounded `iterations` and `timeout_seconds`. Register its `optimizer_config_digest` independently. The output includes the proposed source plus the population and alternative receipts. A native target must explicitly support the replacement before it can be admitted.
+
+Live optimizer access requires `HARNESS_EVOLUTION_OPTIMIZER_ACCESS_FACTORY` to identify the deployment's provider-owner binding. It must check current grants, return the exact source digest set and the per-job hard cap in an `OptimizerAccess`, bind model calls to that hard cap, and return settled metering without resubmitting anything. This binding is called during preparation and recovery and must be side-effect free. No approved provider, no verified profile, or no current authorization means no launch. There is no live-model default. A provider can override the registered provider through `HARNESS_EVOLUTION_PROVIDER_FACTORY` when it implements the same durable acceptance contract.
+
+## Candidate isolation and evidence
+
+The search evaluator is trusted operator code. Its signature is `evaluate(candidate, holdout)`. Each `candidate.function_name(*args, **kwargs)` call sends only the candidate source and one permitted JSON input to a fresh gVisor container. The scoring code, expected outputs, complete corpus, credentials and production stores are never staged inside. The container has no network, host mounts, writable image, or Linux capabilities. Bounded JSON outputs are data, never a score or evaluator executable supplied by the candidate. A static audit can reject obvious policy violations earlier and is not the isolation boundary.
+
+Install an operator-pinned Python image digest locally on an isolated Linux worker with a dedicated Docker daemon running `runsc`. Configure `HARNESS_EVOLUTION_SANDBOX_SOCKET` with that `unix:///` socket and `HARNESS_EVOLUTION_SANDBOX_IMAGE` with an `image@sha256:<digest>` reference. The image must contain `/usr/local/bin/python` and `/usr/bin/timeout`, have no embedded provider credentials, and run with the configured resource caps. Use `HARNESS_EVOLUTION_SANDBOX_DOCKER_BIN` if the Docker CLI is not `/usr/bin/docker`. No daemon, image or runtime means no qualification and no host-Python fallback.
+
+```bash
+python -m pytest -q apps/harness_generations/tests apps/harness_generations/research
+```
+
+Local broker/database tests do not certify deployed broker restart, hostile workload isolation, live optimizer spend, or Huginn efficacy. Runtime, live optimizer, and research gates retain their explicit operator prerequisites. Native assessment uses the separate signed report producer documented in `protected_report.py`; optimizer access carries no evaluator signing key.

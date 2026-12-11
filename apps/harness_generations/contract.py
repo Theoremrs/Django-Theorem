@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from typing import Any
+from typing import Any, Literal
 
 from ninja import Schema
 from pydantic import Field
@@ -32,52 +32,43 @@ def canonical_json_bytes(value: Any) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
 
 
 def compute_callback_mac(
     secret: str,
+    tenant_id: str,
+    harness_id: str,
     experiment_id: str,
+    manifest_digest: str,
+    artifact_handle: str,
     artifact_sha256: str,
-    incumbent_digest: str,
 ) -> str:
-    """Compute authenticated callback digest matching Rust `compute_callback_mac` byte-for-byte."""
-    hasher = hashlib.sha256()
-    hasher.update(b"theorem.harness.callback/v1:")
-    hasher.update(secret.encode("utf-8"))
-    hasher.update(b":")
-    hasher.update(experiment_id.encode("utf-8"))
-    hasher.update(b":")
-    hasher.update(artifact_sha256.encode("utf-8"))
-    hasher.update(b":")
-    hasher.update(incumbent_digest.encode("utf-8"))
-    return hasher.hexdigest()
-
-
-def verify_callback_mac(
-    secret: str,
-    experiment_id: str,
-    artifact_sha256: str,
-    incumbent_digest: str,
-    signature_hex: str,
-) -> bool:
-    expected = compute_callback_mac(secret, experiment_id, artifact_sha256, incumbent_digest)
-    return hmac.compare_digest(expected.encode("ascii"), signature_hex.strip().encode("ascii"))
+    """Authenticate the tenant, experiment and exact immutable artifact identity."""
+    payload = canonical_json_bytes([
+        "theorem.harness.callback/v2", tenant_id, harness_id, experiment_id,
+        manifest_digest, artifact_handle, artifact_sha256,
+    ])
+    return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
 
 class ExperimentSubmitSchema(Schema):
-    experiment_id: str
-    idempotency_key: str
-    tenant_id: str
-    harness_id: str
+    experiment_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=160)
+    tenant_id: str = Field(min_length=1, max_length=160)
+    harness_id: str = Field(min_length=1, max_length=128)
     incumbent_ordinal: int = Field(ge=1)
-    incumbent_composition_digest: str
-    objective_digest: str
+    incumbent_composition_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    objective_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    objective: dict[str, Any]
+    purpose: Literal["local_candidate_discovery", "hosted_structural_optimization", "semantic_prompt_optimization", "neural_adapter_training"]
+    locality: Literal["local_only", "hosted_control_plane", "external_gpu_worker"]
     pinned_source_digests: dict[str, str] = Field(default_factory=dict)
-    evaluator_pin: str
-    optimizer_pin: str
-    budget_ceiling_units: float = Field(gt=0.0)
-    manifest_digest: str
+    evaluator_pin: str = Field(min_length=1, max_length=160)
+    optimizer_pin: str = Field(min_length=1, max_length=160)
+    budget_ceiling_units: float = Field(gt=0.0, allow_inf_nan=False)
+    manifest_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
 
 
 class ExperimentJobHandleSchema(Schema):
@@ -86,6 +77,8 @@ class ExperimentJobHandleSchema(Schema):
     manifest_digest: str
     status: str
     launch_count: int
+    launch_claimed: bool = False
+    budget_spent_units: float | None = None
     provider_launch_token: str | None = None
     artifact_handle: str | None = None
     artifact_sha256: str | None = None

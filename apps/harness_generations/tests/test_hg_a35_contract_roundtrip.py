@@ -11,7 +11,6 @@ from apps.harness_generations.contract import (
     OPENEVOLVE_PIN,
     compute_callback_mac,
     sha256_prefixed,
-    verify_callback_mac,
 )
 from apps.harness_generations.models import HarnessExperimentJob
 from apps.harness_generations.worker import (
@@ -65,6 +64,17 @@ def test_hg_a35_experiment_submit_idempotency_and_sha256_artifact_readback():
         "optimizer_pin": OPENEVOLVE_PIN,
         "budget_ceiling_units": 5.0,
         "manifest_digest": "sha256:" + ("4" * 64),
+        "purpose": "hosted_structural_optimization",
+        "locality": "hosted_control_plane",
+        "objective": {
+            "tenant_id": tenant.slug,
+            "harness_id": "hrn_abc123",
+            "objective_digest": "sha256:" + ("2" * 64),
+            "requested_purpose": "hosted_structural_optimization",
+            "requested_locality": "hosted_control_plane",
+            "max_budget_units": 5.0,
+            "selected_experience_ids": ["exp-1"],
+        },
     }
 
     r1 = client.post(
@@ -99,6 +109,16 @@ def test_hg_a35_experiment_submit_idempotency_and_sha256_artifact_readback():
     )
     assert r_conflict.status_code == 409
 
+    # Reusing the same manifest digest cannot change frozen execution fields.
+    edited_objective = dict(manifest["objective"], goal_description="replacement")
+    changed = client.post(
+        "/api/v1/harness-generations/experiments/",
+        data=json.dumps(dict(manifest, objective=edited_objective)),
+        content_type="application/json",
+        **headers,
+    )
+    assert changed.status_code == 409
+
     # Run bounded worker once -> produces SHA-256 verified immutable artifact.
     cand_bytes = json.dumps({"candidate_version": 2, "components": {}}).encode("utf-8")
     provider = CountingProvider(cand_bytes)
@@ -119,24 +139,60 @@ def test_hg_a35_experiment_submit_idempotency_and_sha256_artifact_readback():
     assert r_art.content == cand_bytes
     assert r_art["X-Artifact-Sha256"] == sha256_prefixed(cand_bytes)
 
-    # Verify Rust-compatible authenticated callback MAC round-trip.
-    mac = compute_callback_mac(
-        "theorem-local-dev-callback-secret",
-        "exp-a35-001",
-        body["artifact_sha256"],
-        manifest["incumbent_composition_digest"],
+
+
+def test_hg_a35_callback_matches_independent_v2_hmac_vector():
+    fields = ("tenant-ü", "harness", "experiment", "manifest", "handle", "sha256:digest")
+    assert compute_callback_mac("qualified-secret", *fields) == (
+        "416402b82957fa9e601df17f13ea0a66204a5b478bfbfda574c5a850278cabb9"
     )
-    assert verify_callback_mac(
-        "theorem-local-dev-callback-secret",
-        "exp-a35-001",
-        body["artifact_sha256"],
-        manifest["incumbent_composition_digest"],
-        mac,
+
+
+@pytest.mark.django_db(transaction=True)
+def test_hg_a35_callback_delivery_waits_for_ack_and_replays_exact_signed_artifact(settings):
+    import httpx
+
+    from apps.harness_generations.tasks import send_completion_callback
+
+    tenant = Tenant.objects.create(slug="callback-delivery", display_name="Callback tenant")
+    job = HarnessExperimentJob.objects.create(
+        tenant=tenant, callback_tenant_id=tenant.slug,
+        experiment_id="exp-callback", harness_id="hrn-callback",
+        idempotency_key="callback-test", manifest_digest="sha256:" + "a" * 64,
+        incumbent_ordinal=1, incumbent_composition_digest="sha256:" + "b" * 64,
+        objective_digest="sha256:" + "c" * 64, evaluator_pin="eval",
+        optimizer_pin=OPENEVOLVE_PIN, budget_ceiling_units=5.0,
     )
-    assert not verify_callback_mac(
-        "theorem-local-dev-callback-secret",
-        "exp-a35-001",
-        body["artifact_sha256"],
-        manifest["incumbent_composition_digest"],
-        "0" * 64,
-    )
+    settings.HARNESS_EVOLUTION_CALLBACKS = {
+        tenant.slug: {"base_url": "https://theorem.test", "secret": "qualification-only-secret"},
+    }
+    signed_requests = []
+
+    def handle(request):
+        assert str(request.url) == (
+            "https://theorem.test/api/generations/v1/harnesses/hrn-callback/experiments/exp-callback/callback"
+        )
+        signed_requests.append(json.loads(request.content))
+        return httpx.Response(503 if len(signed_requests) == 1 else 200)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        assert not send_completion_callback(job, client=client)
+        completed = execute_experiment_job(str(job.pk), CountingProvider(b'{"candidate":"callback"}'))
+        with pytest.raises(httpx.HTTPStatusError):
+            send_completion_callback(completed, client=client)
+        job.refresh_from_db()
+        assert job.callback_delivered_at is None
+        assert send_completion_callback(job, client=client)
+        job.refresh_from_db()
+        assert job.callback_delivered_at is not None
+        assert not send_completion_callback(job, client=client)
+
+    assert signed_requests == [{
+        "tenant_id": tenant.slug,
+        "artifact_handle": job.artifact_handle,
+        "artifact_sha256": job.artifact_sha256,
+        "callback_signature_hex": compute_callback_mac(
+            "qualification-only-secret", tenant.slug, job.harness_id, job.experiment_id,
+            job.manifest_digest, job.artifact_handle, job.artifact_sha256,
+        ),
+    }] * 2

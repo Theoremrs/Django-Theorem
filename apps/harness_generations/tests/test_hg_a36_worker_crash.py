@@ -14,6 +14,7 @@ from apps.harness_generations.contract import OPENEVOLVE_PIN, sha256_prefixed
 from apps.harness_generations.models import HarnessExperimentJob
 from apps.harness_generations.worker import (
     InjectedWorkerCrash,
+    ProviderAcceptance,
     ProviderLaunchResult,
     WorkerCrashPoint,
     execute_experiment_job,
@@ -65,7 +66,7 @@ def _create_job(tenant: Tenant, suffix: str) -> HarnessExperimentJob:
     "crash_point",
     [
         WorkerCrashPoint.BEFORE_LAUNCH,
-        WorkerCrashPoint.AFTER_LAUNCH_ACCEPTED_BEFORE_ACK,
+        WorkerCrashPoint.AFTER_ACCEPTANCE_CHECKPOINT,
         WorkerCrashPoint.BEFORE_PUBLICATION,
     ],
 )
@@ -118,7 +119,7 @@ def test_hg_a36_cancelled_job_after_unacked_crash_never_publishes():
         execute_experiment_job(
             str(job.id),
             provider,
-            crash_point=WorkerCrashPoint.AFTER_LAUNCH_ACCEPTED_BEFORE_ACK,
+            crash_point=WorkerCrashPoint.AFTER_ACCEPTANCE_CHECKPOINT,
         )
 
     # Cancel before recovery.
@@ -129,4 +130,112 @@ def test_hg_a36_cancelled_job_after_unacked_crash_never_publishes():
     settled = execute_experiment_job(str(job.id), provider)
     assert settled.status == HarnessExperimentJob.Status.CANCELLED
     assert settled.artifact_handle == ""
+    assert provider.billable_launches == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_hg_a36_provider_acceptance_before_token_never_resubmits():
+    tenant = Tenant.objects.create(slug="tenant-a36-unknown", display_name="Crash Tenant")
+    job = _create_job(tenant, "unknown")
+
+    class LostAcknowledgement(StrictBillingProvider):
+        receipt = None
+
+        def launch(self, job):
+            self.receipt = super().launch(job)
+            raise ConnectionError("response lost after provider acceptance")
+
+        def reconcile_accepted(self, job):
+            assert job.pk
+            return self.receipt if self.poll_reconciliations else None
+
+    provider = LostAcknowledgement(b'{"candidate": "recovered"}')
+    with pytest.raises(ConnectionError):
+        execute_experiment_job(str(job.id), provider)
+
+    unresolved = execute_experiment_job(str(job.id), provider)
+    assert unresolved.status == "launch_outcome_unknown"
+    assert not unresolved.provider_launch_token
+    assert not unresolved.artifact_handle
+    assert provider.billable_launches == 1
+
+    provider.poll_reconciliations += 1
+    recovered = execute_experiment_job(str(job.id), provider)
+    assert recovered.status == "completed"
+    assert recovered.provider_launch_token == provider.receipt.launch_token
+    assert provider.billable_launches == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_hg_a36_pending_provider_is_never_resubmitted():
+    job = _create_job(
+        Tenant.objects.create(slug="tenant-a36-pending", display_name="Crash Tenant"), "pending",
+    )
+
+    class PendingProvider(StrictBillingProvider):
+        ready = False
+
+        def launch(self, job):
+            self.billable_launches += 1
+            return ProviderAcceptance("provider-tok")
+
+        def poll_existing(self, token):
+            assert token == "provider-tok"
+            return super().poll_existing(token) if self.ready else None
+
+    provider = PendingProvider(b'{"candidate":"settled"}')
+    pending = execute_experiment_job(str(job.pk), provider)
+    assert pending.status == "launch_accepted_unacked"
+    assert pending.provider_launch_token == "provider-tok"
+    assert pending.launch_count == 1
+    assert pending.artifact_handle == ""
+
+    still_pending = execute_experiment_job(str(job.pk), provider)
+    assert still_pending.status == "launch_accepted_unacked"
+    provider.ready = True
+    completed = execute_experiment_job(str(job.pk), provider)
+    assert completed.status == "completed"
+    assert provider.billable_launches == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_hg_a36_duplicate_delivery_while_first_provider_call_is_in_flight():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from django.db import close_old_connections
+
+    job = _create_job(
+        Tenant.objects.create(slug="tenant-a36-parallel", display_name="Crash Tenant"), "parallel",
+    )
+    started, finish = Event(), Event()
+
+    class BlockingProvider(StrictBillingProvider):
+        def launch(self, job):
+            result = super().launch(job)
+            started.set()
+            assert finish.wait(10)
+            return result
+
+        def reconcile_accepted(self, job):
+            return None
+
+    provider = BlockingProvider(b'{"candidate":"one-launch"}')
+
+    def execute_first_delivery():
+        try:
+            return execute_experiment_job(str(job.pk), provider)
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        first = workers.submit(execute_first_delivery)
+        try:
+            assert started.wait(10)
+            competing = execute_experiment_job(str(job.pk), provider)
+            assert competing.status == "launch_outcome_unknown"
+            assert not competing.artifact_handle
+        finally:
+            finish.set()
+        assert first.result(timeout=10).status == "completed"
     assert provider.billable_launches == 1

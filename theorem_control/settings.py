@@ -265,11 +265,21 @@ PLANTUML_SHA256 = env(
 PLANTUML_SECURITY_PROFILE = env("PLANTUML_SECURITY_PROFILE", default="SANDBOX")
 
 # Celery
+HARNESS_EVOLUTION_PROFILE_DIR = env("HARNESS_EVOLUTION_PROFILE_DIR", default="")
+HARNESS_EVOLUTION_OPTIMIZER_ACCESS_FACTORY = env("HARNESS_EVOLUTION_OPTIMIZER_ACCESS_FACTORY", default="")
+HARNESS_EVOLUTION_LOCAL_DEPLOYMENT = env.bool("HARNESS_EVOLUTION_LOCAL_DEPLOYMENT", default=False)
+HARNESS_EVOLUTION_PROVIDER_FACTORY = env("HARNESS_EVOLUTION_PROVIDER_FACTORY", default="")
+HARNESS_EVOLUTION_SANDBOX_DOCKER_BIN = env("HARNESS_EVOLUTION_SANDBOX_DOCKER_BIN", default="/usr/bin/docker")
+HARNESS_EVOLUTION_SANDBOX_IMAGE = env("HARNESS_EVOLUTION_SANDBOX_IMAGE", default="")
+HARNESS_EVOLUTION_SANDBOX_SOCKET = env("HARNESS_EVOLUTION_SANDBOX_SOCKET", default="")
+HARNESS_EVOLUTION_CALLBACKS = env.json("HARNESS_EVOLUTION_CALLBACKS", default={})
+
 CELERY_BROKER_URL = VALKEY_URL or "memory://"
 CELERY_RESULT_BACKEND = "cache+memory://" if not VALKEY_URL else VALKEY_URL
 CELERY_TASK_ALWAYS_EAGER = env.bool("CELERY_TASK_ALWAYS_EAGER", default=False)
 CELERY_TASK_EAGER_PROPAGATES = True
 CELERY_TASK_ROUTES = {
+    "apps.harness_generations.tasks.run_experiment": {"queue": "harness.evolution"},
     "apps.orchestration.tasks.run_r_*": {"queue": "offload.r"},
     "apps.orchestration.tasks.run_offload_r": {"queue": "offload.r"},
     "theorem_control.rl.tasks.run_eval": {"queue": "rl"},
@@ -284,6 +294,10 @@ COMPETENCE_SWEEP_INTERVAL_SECONDS = env.int(
     "COMPETENCE_SWEEP_INTERVAL_SECONDS", default=60 * 60
 )
 CELERY_BEAT_SCHEDULE = {
+    "harness-evolution-reconciliation": {
+        "task": "apps.harness_generations.tasks.sweep_experiments",
+        "schedule": 60,
+    },
     "document-extraction-sweep": {
         "task": "apps.extraction.document_tasks.sweep_document_jobs",
         "schedule": EXTRACTION_SWEEP_INTERVAL_SECONDS,

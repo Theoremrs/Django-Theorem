@@ -26,6 +26,7 @@ def test_hg_a37_corrupt_and_quarantined_artifacts_refused_on_readback():
 
     job = HarnessExperimentJob.objects.create(
         tenant=tenant,
+        status=HarnessExperimentJob.Status.COMPLETED,
         experiment_id="exp-a37",
         harness_id="hrn_a37",
         idempotency_key="idem-a37",

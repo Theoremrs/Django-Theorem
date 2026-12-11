@@ -1,22 +1,15 @@
-"""Crash-safe experiment worker with deterministic fault injection (HG-TR15, HG-A36).
-
-Guarantees across broker/worker crashes:
-1. Crash BEFORE launch -> safe retry launches once (`launch_count == 1`).
-2. Crash AFTER provider accepted launch BEFORE ack -> `provider_launch_token` and
-   `status = LAUNCH_ACCEPTED_UNACKED` are durably persisted; retry reconciles the
-   existing accepted launch without issuing a second billable provider launch!
-3. Crash BEFORE artifact publication -> retry publishes from durable checkpoint with
-   ZERO duplicate provider launch (`launch_count == 1`).
-4. Partial/crashed output NEVER promotes or reaches `COMPLETED`.
-"""
+"""Fence provider submission before sending and publish only settled candidate bytes."""
 
 from __future__ import annotations
 
+import json
+import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Protocol
 
 from django.db import transaction
+from django.utils import timezone
 
 from apps.harness_generations.contract import sha256_prefixed
 from apps.harness_generations.models import (
@@ -28,7 +21,7 @@ from apps.harness_generations.models import (
 class WorkerCrashPoint(str, Enum):
     NONE = "none"
     BEFORE_LAUNCH = "before_launch"
-    AFTER_LAUNCH_ACCEPTED_BEFORE_ACK = "after_launch_accepted_before_ack"
+    AFTER_ACCEPTANCE_CHECKPOINT = "after_acceptance_checkpoint"
     BEFORE_PUBLICATION = "before_publication"
 
 
@@ -39,17 +32,24 @@ class InjectedWorkerCrash(RuntimeError):
 
 
 @dataclass(frozen=True)
-class ProviderLaunchResult:
+class ProviderAcceptance:
     launch_token: str
+
+
+@dataclass(frozen=True)
+class ProviderLaunchResult(ProviderAcceptance):
     candidate_bytes: bytes
     cost_units: float
 
 
 class ExperimentProvider(Protocol):
-    def launch(self, job: HarnessExperimentJob) -> ProviderLaunchResult:
+    def launch(self, job: HarnessExperimentJob) -> ProviderAcceptance:
         """Issue one billable provider launch."""
 
-    def poll_existing(self, launch_token: str) -> ProviderLaunchResult:
+    def reconcile_accepted(self, job: HarnessExperimentJob) -> ProviderAcceptance | None:
+        """Read only: resolve by durable job ID, or return None when acceptance is unknown."""
+
+    def poll_existing(self, launch_token: str) -> ProviderLaunchResult | None:
         """Reconcile an already-accepted launch without incurring a duplicate billable launch."""
 
 
@@ -61,66 +61,47 @@ def execute_experiment_job(
     on_before_publish: Callable[[HarnessExperimentJob], None] | None = None,
 ) -> HarnessExperimentJob:
     """Execute or recover one `HarnessExperimentJob` idempotently with zero duplicate launches."""
-    with transaction.atomic():
-        job = HarnessExperimentJob.objects.select_for_update().get(id=job_id)
-        if job.status in {
-            HarnessExperimentJob.Status.COMPLETED,
-            HarnessExperimentJob.Status.CANCELLED,
-            HarnessExperimentJob.Status.QUARANTINED,
-        }:
-            return job
+    status = HarnessExperimentJob.Status
+    if crash_point == WorkerCrashPoint.BEFORE_LAUNCH:
+        raise InjectedWorkerCrash(crash_point)
 
-        # Check if we already have an accepted launch token from a previous crash!
-        existing_token = job.provider_launch_token
-        existing_checkpoint = dict(job.checkpoint_json or {})
-
-        if not existing_token:
-            job.status = HarnessExperimentJob.Status.LAUNCHING
-            job.save(update_fields=["status", "updated_at"])
-
-    if not existing_token:
-        if crash_point == WorkerCrashPoint.BEFORE_LAUNCH:
-            raise InjectedWorkerCrash(crash_point)
-
-        # Perform exactly ONE billable provider launch and persist token atomically immediately.
+    # Commit the only submit claim before issuing a possibly billable effect.
+    # A crash from this point until acknowledgment is ambiguous. No worker
+    # uses absence of a receipt as evidence that another launch is safe.
+    with transaction.atomic(durable=True):
+        won_claim = HarnessExperimentJob.objects.filter(pk=job_id, status=status.QUEUED).update(
+            status=status.LAUNCH_OUTCOME_UNKNOWN, launch_claimed_at=timezone.now(),
+            error_detail="", updated_at=timezone.now(),
+        )
+    job = HarnessExperimentJob.objects.get(pk=job_id)
+    if job.status in TERMINAL and not needs_cancelled_settlement(job):
+        return job
+    if won_claim and job.status == status.CANCELLED:
+        # The claimant can attest that it did not submit a provider request.
+        HarnessExperimentJob.objects.filter(
+            pk=job_id, status=status.CANCELLED, provider_launch_token="",
+        ).update(budget_spent_units=0)
+        return HarnessExperimentJob.objects.get(pk=job_id)
+    if won_claim:
         launch_result = provider.launch(job)
-        with transaction.atomic():
-            job = HarnessExperimentJob.objects.select_for_update().get(id=job_id)
-            if job.status == HarnessExperimentJob.Status.CANCELLED:
-                return job
-            job.provider_launch_token = launch_result.launch_token
-            job.launch_count += 1
-            job.budget_spent_units = launch_result.cost_units
-            job.status = HarnessExperimentJob.Status.LAUNCH_ACCEPTED_UNACKED
-            job.checkpoint_json = {
-                "launch_token": launch_result.launch_token,
-                "candidate_utf8": launch_result.candidate_bytes.decode("utf-8"),
-                "candidate_sha256": sha256_prefixed(launch_result.candidate_bytes),
-                "cost_units": launch_result.cost_units,
-            }
-            job.save(
-                update_fields=[
-                    "provider_launch_token",
-                    "launch_count",
-                    "budget_spent_units",
-                    "status",
-                    "checkpoint_json",
-                    "updated_at",
-                ]
-            )
-        if crash_point == WorkerCrashPoint.AFTER_LAUNCH_ACCEPTED_BEFORE_ACK:
-            raise InjectedWorkerCrash(crash_point)
+    elif job.provider_launch_token:
+        launch_result = _read_checkpoint(job, provider)
+    elif job.status in {status.LAUNCHING, status.LAUNCH_OUTCOME_UNKNOWN, status.CANCELLED}:
+        lookup = getattr(provider, "reconcile_accepted", None)
+        launch_result = lookup(job) if lookup is not None else None
     else:
-        # Recovery path: NEVER issue a duplicate billable launch! Reconcile accepted token / checkpoint.
-        if "candidate_utf8" in existing_checkpoint:
-            launch_result = ProviderLaunchResult(
-                launch_token=existing_token,
-                candidate_bytes=existing_checkpoint["candidate_utf8"].encode("utf-8"),
-                cost_units=float(existing_checkpoint.get("cost_units", 0.0)),
-            )
-        else:
-            launch_result = provider.poll_existing(existing_token)
+        return job
 
+    if launch_result is None:
+        return job
+    job = record_provider_acceptance(job_id, launch_result)
+    if job.status in TERMINAL:
+        return job
+    if won_claim and crash_point == WorkerCrashPoint.AFTER_ACCEPTANCE_CHECKPOINT:
+        raise InjectedWorkerCrash(crash_point)
+
+    if not isinstance(launch_result, ProviderLaunchResult):
+        return job
     if on_before_publish is not None:
         on_before_publish(job)
 
@@ -130,14 +111,11 @@ def execute_experiment_job(
     # Atomic durable publication of immutable content-addressed artifact.
     payload = launch_result.candidate_bytes
     digest = sha256_prefixed(payload)
-    handle = f"art-{job.experiment_id}-{digest.removeprefix('sha256:')[:16]}"
+    handle = f"art-{job.pk}-{digest.removeprefix('sha256:')}"
 
     with transaction.atomic():
         job = HarnessExperimentJob.objects.select_for_update().get(id=job_id)
-        if job.status in {
-            HarnessExperimentJob.Status.CANCELLED,
-            HarnessExperimentJob.Status.QUARANTINED,
-        }:
+        if job.status in TERMINAL:
             return job
         HarnessImmutableArtifact.objects.get_or_create(
             handle=handle,
@@ -162,3 +140,97 @@ def execute_experiment_job(
             ]
         )
         return job
+
+
+TERMINAL = frozenset({
+    HarnessExperimentJob.Status.CANCELLED,
+    HarnessExperimentJob.Status.COMPLETED,
+    HarnessExperimentJob.Status.FAILED,
+    HarnessExperimentJob.Status.INCONCLUSIVE,
+    HarnessExperimentJob.Status.QUARANTINED,
+})
+
+
+def needs_cancelled_settlement(job: HarnessExperimentJob) -> bool:
+    return (
+        job.status == HarnessExperimentJob.Status.CANCELLED
+        and job.launch_claimed_at is not None
+        and job.budget_spent_units is None
+    )
+
+
+def _read_checkpoint(job: HarnessExperimentJob, provider: ExperimentProvider) -> ProviderLaunchResult | None:
+    checkpoint = job.checkpoint_json
+    if "candidate_utf8" not in checkpoint:
+        return provider.poll_existing(job.provider_launch_token)
+    payload = checkpoint["candidate_utf8"].encode("utf-8")
+    if sha256_prefixed(payload) != checkpoint.get("candidate_sha256"):
+        raise ValueError("experiment checkpoint bytes do not match their digest")
+    return ProviderLaunchResult(job.provider_launch_token, payload, checkpoint["cost_units"])
+
+
+MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
+
+
+def _candidate_json(result: ProviderLaunchResult) -> str:
+    if len(result.candidate_bytes) > MAX_ARTIFACT_BYTES:
+        raise ValueError("provider candidate exceeded artifact size limit")
+    candidate_utf8 = result.candidate_bytes.decode("utf-8")
+    candidate_value = json.loads(candidate_utf8)
+    if not isinstance(candidate_value, dict):
+        raise ValueError("provider candidate was not a JSON object")
+    json.dumps(candidate_value, allow_nan=False)
+    return candidate_utf8
+
+
+@transaction.atomic
+def record_provider_acceptance(job_id: str, result: ProviderAcceptance) -> HarnessExperimentJob:
+    job = HarnessExperimentJob.objects.select_for_update().get(pk=job_id)
+    if not result.launch_token or len(result.launch_token) > 160:
+        raise ValueError("invalid provider launch token")
+    if job.provider_launch_token and job.provider_launch_token != result.launch_token:
+        raise ValueError("provider returned conflicting launch tokens")
+    if job.status in TERMINAL - {HarnessExperimentJob.Status.CANCELLED}:
+        return job
+    if job.provider_launch_token and "candidate_sha256" in job.checkpoint_json:
+        if isinstance(result, ProviderLaunchResult) and (
+            job.checkpoint_json.get("candidate_sha256") != sha256_prefixed(result.candidate_bytes)
+        ):
+            raise ValueError("provider returned conflicting candidate bytes")
+        return job
+
+    job.provider_launch_token = result.launch_token
+    job.launch_count = 1
+    if not isinstance(result, ProviderLaunchResult):
+        if job.status != HarnessExperimentJob.Status.CANCELLED:
+            job.status = HarnessExperimentJob.Status.LAUNCH_ACCEPTED_UNACKED
+        job.save(update_fields=["provider_launch_token", "launch_count", "status", "updated_at"])
+        return job
+    if not math.isfinite(result.cost_units) or result.cost_units < 0:
+        if job.status != HarnessExperimentJob.Status.CANCELLED:
+            job.status = HarnessExperimentJob.Status.QUARANTINED
+            job.error_detail = "invalid provider cost receipt"
+    else:
+        job.budget_spent_units = result.cost_units
+        if job.status != HarnessExperimentJob.Status.CANCELLED:
+            if result.cost_units > job.budget_ceiling_units:
+                job.status = HarnessExperimentJob.Status.QUARANTINED
+                job.error_detail = "provider cost exceeded experiment budget"
+            else:
+                try:
+                    candidate_utf8 = _candidate_json(result)
+                except (ValueError, UnicodeError, RecursionError):
+                    job.status = HarnessExperimentJob.Status.QUARANTINED
+                    job.error_detail = "provider did not return a bounded UTF-8 JSON candidate object"
+                else:
+                    job.status = HarnessExperimentJob.Status.LAUNCH_ACCEPTED_UNACKED
+                    job.checkpoint_json = {
+                        "candidate_utf8": candidate_utf8,
+                        "candidate_sha256": sha256_prefixed(result.candidate_bytes),
+                        "cost_units": result.cost_units,
+                    }
+    job.save(update_fields=[
+        "provider_launch_token", "launch_count", "budget_spent_units", "status",
+        "error_detail", "checkpoint_json", "updated_at",
+    ])
+    return job
