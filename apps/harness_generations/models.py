@@ -45,6 +45,7 @@ class HarnessExperimentJob(models.Model):
     purpose = models.CharField(max_length=64, blank=True, default="")
     locality = models.CharField(max_length=64, blank=True, default="")
     objective_digest = models.CharField(max_length=128)
+    local_inputs_json = models.JSONField(null=True, blank=True, editable=False)
     pinned_source_digests_json = models.JSONField(default=dict, blank=True)
     evaluator_pin = models.CharField(max_length=160)
     optimizer_pin = models.CharField(max_length=160)

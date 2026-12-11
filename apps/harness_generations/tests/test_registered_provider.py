@@ -138,3 +138,84 @@ def test_structural_receipt_binds_the_isolated_incumbent_before_search(settings,
     assert artifact["receipt"]["incumbent_output_policy"] == before
     assert artifact["replacement_kind"] == "structural_output_policy"
     assert json.loads(artifact["replacement_text"]) == after
+
+
+@pytest.mark.django_db(transaction=True)
+def test_local_authorized_inputs_need_no_profile_and_never_appear_in_status(settings):
+    from django.test import Client
+
+    from apps.keys.auth import EVOLUTION_WILDCARD_SCOPE
+    from apps.keys.mint import mint_api_key
+
+    settings.ROOT_URLCONF = "apps.harness_generations.urls"
+    settings.HARNESS_EVOLUTION_LOCAL_DEPLOYMENT = True
+    settings.HARNESS_EVOLUTION_PROFILE_DIR = ""
+    settings.HARNESS_EVOLUTION_PROVIDER_FACTORY = ""
+    settings.HARNESS_EVOLUTION_CALLBACKS = {}
+    client = Client()
+    tenant = Tenant.objects.create(slug="local-registration", display_name="Local registration")
+    key = mint_api_key(tenant, scopes=[EVOLUTION_WILDCARD_SCOPE], label="local-registration")
+    auth = {"HTTP_AUTHORIZATION": f"Bearer {key.plaintext}"}
+    journal = '[{"event_type":"RUN.CREATED","private":"secret-journal-data"},{"event_type":"RUN.CLOSED"}]'
+    objective_digest = "sha256:" + "b" * 64
+    manifest = {
+        "experiment_id": "local-registration",
+        "harness_id": "hrn-local",
+        "tenant_id": tenant.slug,
+        "idempotency_key": "local-registration",
+        "manifest_digest": "sha256:" + "a" * 64,
+        "objective_digest": objective_digest,
+        "incumbent_composition_digest": "sha256:" + "c" * 64,
+        "incumbent_ordinal": 1,
+        "evaluator_pin": "theorem.duplicate-instructions/v1",
+        "optimizer_pin": "theorem.deterministic-text/v1",
+        "purpose": "local_candidate_discovery",
+        "locality": "local_only",
+        "budget_ceiling_units": 1.0,
+        "pinned_source_digests": {"xp": sha256_prefixed(journal.encode())},
+        "objective": {
+            "tenant_id": tenant.slug, "harness_id": "hrn-local", "objective_digest": objective_digest,
+            "requested_purpose": "local_candidate_discovery", "requested_locality": "local_only",
+            "max_budget_units": 1.0, "selected_experience_ids": ["xp"], "permitted_component_roles": ["foreground"],
+        },
+        "local_inputs": {
+            "component_id": "turn-instructions", "component_role": "foreground",
+            "seed": "Check sources.\nKeep attribution.\nCheck sources.",
+            "journals": {"xp": journal},
+        },
+    }
+
+    url = "/api/v1/harness-generations/experiments/"
+
+    def submit(patch):
+        return client.post(url, data=json.dumps({**manifest, **patch}), content_type="application/json", **auth)
+
+    inputs = manifest["local_inputs"]
+    settings.HARNESS_EVOLUTION_LOCAL_DEPLOYMENT = False
+    assert submit({}).status_code == 403
+    settings.HARNESS_EVOLUTION_LOCAL_DEPLOYMENT = True
+    hosted = dict(manifest["objective"], requested_locality="hosted_control_plane")
+    assert submit({"locality": "hosted_control_plane", "objective": hosted}).status_code == 403
+    assert submit({"local_inputs": {**inputs, "journals": {"xp": journal + " "}}}).status_code == 422
+    oversized_journal = json.dumps([{"event_type": "RUN.CLOSED", "data": "x" * (256 * 1024)}])
+    assert submit({
+        "pinned_source_digests": {"xp": sha256_prefixed(oversized_journal.encode())},
+        "local_inputs": {**inputs, "journals": {"xp": oversized_journal}},
+    }).status_code == 422
+    created = submit({})
+    assert created.status_code == 201, created.content
+    assert submit({}).status_code == 200
+    assert submit({"local_inputs": {**inputs, "seed": "Different instructions."}}).status_code == 409
+
+    job_id = created.json()["job_id"]
+    run_experiment.apply(args=[job_id]).get()
+    result = client.get(f"{url}local-registration/", **auth)
+    assert result.json()["status"] == "completed"
+    assert result.json()["launch_count"] == 1
+    assert "local_inputs" not in result.json()
+    artifact = client.get(
+        f"/api/v1/harness-generations/artifacts/{result.json()['artifact_handle']}/", **auth,
+    )
+    assert artifact.json()["receipt"]["source_event_count"] == 2
+    assert artifact.json()["replacement_text"] == "Check sources.\nKeep attribution."
+    assert b"secret-journal-data" not in artifact.content

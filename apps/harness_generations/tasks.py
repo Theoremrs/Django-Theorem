@@ -20,7 +20,7 @@ RETRY_DELAY = timedelta(minutes=1)
 def _provider_factory() -> str:
     if settings.HARNESS_EVOLUTION_PROVIDER_FACTORY:
         return settings.HARNESS_EVOLUTION_PROVIDER_FACTORY
-    if settings.HARNESS_EVOLUTION_PROFILE_DIR:
+    if settings.HARNESS_EVOLUTION_PROFILE_DIR or settings.HARNESS_EVOLUTION_LOCAL_DEPLOYMENT:
         return "apps.harness_generations.providers.registered_provider"
     return ""
 
@@ -44,6 +44,8 @@ def run_experiment(job_id: str) -> None:
         status.LAUNCH_ACCEPTED_UNACKED, status.RUNNING,
     } and not needs_cancelled_settlement(job):
         return
+    if job.local_inputs_json is not None:
+        factory_path = "apps.harness_generations.providers.registered_provider"
     provider = import_string(factory_path)(job)
     if provider is None:
         HarnessExperimentJob.objects.filter(pk=job.pk, status=status.QUEUED).update(

@@ -16,7 +16,11 @@ from django.conf import settings
 from django.db import transaction
 from django.utils.module_loading import import_string
 
-from .contract import DSPY_PIN, GEPA_PIN, OPENEVOLVE_PIN, canonical_json_bytes, sha256_prefixed
+from .contract import (
+    DETERMINISTIC_EVALUATOR, DETERMINISTIC_PIN, DSPY_PIN, GEPA_PIN, OPENEVOLVE_PIN,
+    LocalInputsSchema, canonical_json_bytes, sha256_prefixed,
+)
+from .local_inputs import prepare_local_inputs, terminal_journal_count
 from .gepa_worker import SemanticCorpusSplit, run_live_gepa, verify_installed_dspy_gepa_pins
 from .models import HarnessExperimentJob
 from .openevolve_adapter import run_live_openevolve, verify_installed_openevolve_pin
@@ -24,8 +28,6 @@ from .sandbox import export_structural_output_policy
 from .worker import ProviderAcceptance, ProviderLaunchResult, record_provider_acceptance
 
 logger = logging.getLogger(__name__)
-DETERMINISTIC_PIN = "theorem.deterministic-text/v1"
-DETERMINISTIC_EVALUATOR = "theorem.duplicate-instructions/v1"
 SEMANTIC_PIN = f"{DSPY_PIN}+{GEPA_PIN}"
 MAX_INPUT_BYTES = 1024 * 1024
 
@@ -264,32 +266,28 @@ def _bounded_limit(profile: dict, name: str, maximum: int) -> int:
     return value
 
 
-def _validated_terminal_journal_count(job: HarnessExperimentJob, inputs: dict[str, bytes]) -> int:
-    sources = {
-        f"experience:{source_id}": f"sha256:{digest.removeprefix('sha256:')}"
-        for source_id, digest in job.pinned_source_digests_json.items()
-    }
-    if inputs.keys() != {"seed", *sources}:
-        raise ValueError("deterministic profile must contain exactly the frozen journal sources")
-    terminal = {"RUN.CLOSED", "RUN.FAILED", "RUN.CANCELLED"}
-    total_events = 0
-    for key, digest in sources.items():
-        raw = inputs[key]
-        if sha256_prefixed(raw) != digest:
-            raise ValueError("terminal journal does not match the frozen native source digest")
-        events = json.loads(raw)
-        if not isinstance(events, list) or not events or any(not isinstance(event, dict) for event in events):
-            raise ValueError("terminal journal must be a non-empty event array")
-        event_types = [event.get("event_type") for event in events]
-        if any(not isinstance(kind, str) for kind in event_types):
-            raise ValueError("terminal journal contains an invalid event type")
-        if event_types[-1] not in terminal or terminal.intersection(event_types[:-1]):
-            raise ValueError("terminal journal must end at the first terminal event")
-        total_events += len(event_types)
-    return total_events
+def _local_candidate_provider(job: HarnessExperimentJob) -> RegisteredOptimizerProvider | None:
+    if not (
+        settings.HARNESS_EVOLUTION_LOCAL_DEPLOYMENT
+        and job.locality == "local_only"
+        and job.purpose == "local_candidate_discovery"
+        and job.optimizer_pin == DETERMINISTIC_PIN
+        and job.evaluator_pin == DETERMINISTIC_EVALUATOR
+        and "foreground" in job.objective_json.get("permitted_component_roles", [])
+    ):
+        return None
+    local_inputs = LocalInputsSchema.model_validate(job.local_inputs_json)
+    inputs, event_count = prepare_local_inputs(local_inputs, job.pinned_source_digests_json)
+    return RegisteredOptimizerProvider({"component_id": local_inputs.component_id}, inputs, None, event_count)
 
 
 def registered_provider(job: HarnessExperimentJob) -> RegisteredOptimizerProvider | None:
+    if job.local_inputs_json is not None:
+        try:
+            return _local_candidate_provider(job)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            logger.warning("local optimizer job %s has invalid frozen inputs", job.pk)
+            return None
     root_setting = settings.HARNESS_EVOLUTION_PROFILE_DIR
     if not root_setting or job.locality not in {"hosted_control_plane", "local_only"}:
         return None
@@ -307,7 +305,7 @@ def registered_provider(job: HarnessExperimentJob) -> RegisteredOptimizerProvide
         if optimizer == DETERMINISTIC_PIN:
             if job.evaluator_pin != DETERMINISTIC_EVALUATOR:
                 return None
-            source_event_count = _validated_terminal_journal_count(job, inputs)
+            source_event_count = terminal_journal_count(job.pinned_source_digests_json, inputs)
         elif optimizer in {SEMANTIC_PIN, OPENEVOLVE_PIN}:
             if job.locality == "local_only":
                 return None  # live model traffic requires a separately authorized locality

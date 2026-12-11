@@ -12,9 +12,11 @@ import json
 from typing import Any, Literal
 
 from ninja import Schema
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 # Exact S0 reconciled external pins (never use floating `latest`).
+DETERMINISTIC_PIN = "theorem.deterministic-text/v1"
+DETERMINISTIC_EVALUATOR = "theorem.duplicate-instructions/v1"
 OPENEVOLVE_PIN = "openevolve==0.4.1"
 DSPY_PIN = "dspy==3.5.0"
 GEPA_PIN = "gepa==0.1.4"
@@ -53,6 +55,15 @@ def compute_callback_mac(
     return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
 
+class LocalInputsSchema(Schema):
+    model_config = ConfigDict(extra="forbid")
+
+    component_id: Literal["turn-instructions"]
+    component_role: Literal["foreground"]
+    seed: str = Field(min_length=1, max_length=16 * 1024)
+    journals: dict[str, str]
+
+
 class ExperimentSubmitSchema(Schema):
     experiment_id: str = Field(min_length=1, max_length=128)
     idempotency_key: str = Field(min_length=1, max_length=160)
@@ -69,6 +80,7 @@ class ExperimentSubmitSchema(Schema):
     optimizer_pin: str = Field(min_length=1, max_length=160)
     budget_ceiling_units: float = Field(gt=0.0, allow_inf_nan=False)
     manifest_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    local_inputs: LocalInputsSchema | None = None
 
 
 class ExperimentJobHandleSchema(Schema):

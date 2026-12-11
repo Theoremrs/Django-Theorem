@@ -19,12 +19,15 @@ from ninja import Router
 
 from apps.harness_generations.contract import (
     CancelExperimentSchema,
+    DETERMINISTIC_EVALUATOR,
+    DETERMINISTIC_PIN,
     ErrorRefusalSchema,
     ExperimentJobHandleSchema,
     ExperimentSubmitSchema,
     sha256_prefixed,
     canonical_json_bytes,
 )
+from apps.harness_generations.local_inputs import prepare_local_inputs
 from apps.harness_generations.models import (
     HarnessExperimentJob,
     HarnessImmutableArtifact,
@@ -122,6 +125,25 @@ def submit_experiment(request: HttpRequest, body: ExperimentSubmitSchema):
             detail="frozen objective exceeds its bounds or does not match the experiment scope",
         )
 
+    if body.local_inputs is not None:
+        if (
+            body.locality != "local_only" or body.purpose != "local_candidate_discovery"
+            or body.optimizer_pin != DETERMINISTIC_PIN or body.evaluator_pin != DETERMINISTIC_EVALUATOR
+            or not isinstance(body.objective.get("permitted_component_roles"), list)
+            or "foreground" not in body.objective["permitted_component_roles"]
+        ):
+            return 403, ErrorRefusalSchema(
+                code="local_inputs_not_authorized",
+                detail="native inputs are limited to authorized local foreground discovery",
+            )
+        try:
+            prepare_local_inputs(body.local_inputs, body.pinned_source_digests)
+        except (ValueError, RecursionError):
+            return 422, ErrorRefusalSchema(
+                code="local_inputs_invalid",
+                detail="local inputs are out of bounds or do not match the pinned terminal journals",
+            )
+
     header_idem = request.headers.get("Idempotency-Key", "").strip()
     body_idem = body.idempotency_key.strip()
     if header_idem and body_idem and header_idem != body_idem:
@@ -147,6 +169,7 @@ def submit_experiment(request: HttpRequest, body: ExperimentSubmitSchema):
         "purpose": body.purpose,
         "locality": body.locality,
         "pinned_source_digests_json": dict(body.pinned_source_digests),
+        "local_inputs_json": body.local_inputs.model_dump() if body.local_inputs is not None else None,
         "evaluator_pin": body.evaluator_pin,
         "optimizer_pin": body.optimizer_pin,
         "budget_ceiling_units": body.budget_ceiling_units,
@@ -181,7 +204,7 @@ def submit_experiment(request: HttpRequest, body: ExperimentSubmitSchema):
 )
 def get_experiment(request: HttpRequest, experiment_id: str):
     principal = require_machine_key(request, scope=EVOLUTION_READ_SCOPE)
-    job = HarnessExperimentJob.objects.filter(
+    job = HarnessExperimentJob.objects.defer("local_inputs_json").filter(
         tenant=principal.tenant,
         experiment_id=experiment_id,
     ).first()
