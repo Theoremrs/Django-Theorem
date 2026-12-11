@@ -9,7 +9,7 @@ import re
 import tempfile
 import time
 
-from ..contract import HUGINN_MODEL_ID, HUGINN_MODEL_REVISION, sha256_prefixed
+from ..contract_values import HUGINN_MODEL_ID, HUGINN_MODEL_REVISION, sha256_prefixed
 from .runtime import _digest, _number, _records, validate_continual
 from .study import Run
 
@@ -29,8 +29,50 @@ def next_token_pairs(tokens):
     return tokens[:-1], tokens[1:]
 
 
+def continuation_tokens(prompt, sequence, max_new_tokens):
+    if sequence[:len(prompt)] != prompt:
+        raise RuntimeError("generated sequence did not preserve exact input tokens")
+    suffix = sequence[len(prompt):]
+    if not suffix or len(suffix) > max_new_tokens:
+        raise RuntimeError("generation returned no continuation or exceeded its output ceiling")
+    return suffix
+
+
+def measure_continuation(torch, tokenizer, model, ids, *, depth, max_new_tokens, seed, require_text=True):
+    inputs = torch.tensor([ids], device="cuda")
+    device = inputs.device
+    model.eval()
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    started = time.perf_counter()
+    with torch.random.fork_rng(devices=[device]), torch.inference_mode():
+        torch.manual_seed(seed)
+        output = model.generate(
+            input_ids=inputs, max_new_tokens=max_new_tokens, do_sample=False,
+            num_steps=depth, use_cache=False,
+        )
+    torch.cuda.synchronize(device)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    if output.ndim != 2 or output.shape[0] != 1:
+        raise RuntimeError("generation did not return a single token sequence")
+    suffix = continuation_tokens(ids, output[0].tolist(), max_new_tokens)
+    text = tokenizer.decode(suffix, skip_special_tokens=True).strip()
+    if not text and require_text:
+        raise RuntimeError("generation has no non-special continuation text")
+    return text, {
+        "elapsed_ms": elapsed_ms,
+        "input_tokens": len(ids),
+        "new_tokens": len(suffix),
+        "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+        "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
+        "recurrence_depth": depth,
+    }
+
+
 def _adapter_files(path):
-    names = ("adapter_config.json", "adapter_model.safetensors")
+    names = ["adapter_config.json", "adapter_model.safetensors"]
+    if (path / "independent_probe.safetensors").exists():
+        names.append("independent_probe.safetensors")
     return {name: sha256_prefixed((path / name).read_bytes()) for name in names}
 
 
@@ -98,26 +140,26 @@ class HuginnContinualRuntime:
         return tokens
 
     def _generate(self, model, lineage):
-        torch = self._torch
         task = self.plan["tasks"][lineage]
-        ids = self._token_ids(task["prompt"])
+        text, record = measure_continuation(
+            self._torch, self._tokenizer, model, self._token_ids(task["prompt"]),
+            depth=self.plan["recurrence_depth"], max_new_tokens=self.plan["max_new_tokens"],
+            seed=self.plan["seed"], require_text=False,
+        )
+        return text, record["input_tokens"] + record["new_tokens"], int(record["elapsed_ms"])
+
+    def _independent_logits(self, model, lineage):
+        torch = self._torch
+        ids = self._token_ids(self.plan["tasks"][lineage]["prompt"])
         inputs = torch.tensor([ids], device="cuda")
         model.eval()
-        started = time.monotonic()
         with torch.random.fork_rng(devices=[inputs.device]), torch.inference_mode():
-            # The pinned recurrent state initializer is stochastic even for greedy decoding.
             torch.manual_seed(self.plan["seed"])
-            output = model.generate(
-                input_ids=inputs, max_new_tokens=self.plan["max_new_tokens"],
-                do_sample=False, num_steps=self.plan["recurrence_depth"],
-            )
-        if output.ndim != 2 or output.shape[0] != 1 or output.shape[-1] <= len(ids):
-            raise RuntimeError("pinned Huginn runtime returned no continuation")
-        count = int(output.shape[-1])
-        if count - len(ids) > self.plan["max_new_tokens"]:
-            raise RuntimeError("pinned Huginn generation exceeded the approved output ceiling")
-        text = self._tokenizer.decode(output[0, len(ids):], skip_special_tokens=True).strip()
-        return text, count, int((time.monotonic() - started) * 1000)
+            logits = model(input_ids=inputs, num_steps=self.plan["recurrence_depth"],
+                           use_cache=False).logits[0, -1].float().cpu().contiguous()
+        if not torch.isfinite(logits).all():
+            raise RuntimeError("independent probe logits are nonfinite")
+        return logits
 
     def train_immutable(self, batch, parent):
         if (batch, parent is None) not in {("batch_a", True), ("batch_b", False)}:
@@ -139,8 +181,11 @@ class HuginnContinualRuntime:
         optimizer = torch.optim.AdamW(trainable.values(), lr=1e-4)
         lineages = self.plan[f"{batch}_lineage_ids"]
         examples = [next_token_pairs(self._token_ids(self.plan["training"][lid])) for lid in lineages]
-        losses, gradients = [], []
+        losses, gradients, recurrent_gradients = [], [], []
         model.train()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        started_training = time.perf_counter()
         for step in range(self.plan["training_steps_per_batch"]):
             inputs, labels = examples[step % len(examples)]
             optimizer.zero_grad(set_to_none=True)
@@ -155,14 +200,30 @@ class HuginnContinualRuntime:
             if not math.isfinite(value):
                 raise RuntimeError("Huginn reported nonfinite training loss")
             loss.backward()
+            recurrent_norms = [
+                float(param.grad.detach().float().norm())
+                for name, param in trainable.items()
+                if ".core_block." in name and param.grad is not None
+            ]
+            recurrent_gradients.append(max(recurrent_norms, default=0.0))
             norm = float(torch.nn.utils.clip_grad_norm_(list(trainable.values()), 1.0,
                                                        error_if_nonfinite=True))
             optimizer.step()
             losses.append(value)
             gradients.append(norm)
-        if not any(norm > 0 for norm in gradients) or _parameter_digest(torch, trainable) == before:
+        torch.cuda.synchronize()
+        training_measurements = {
+            "training_elapsed_ms": (time.perf_counter() - started_training) * 1000,
+            "training_peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+            "training_peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+        }
+        after = _parameter_digest(torch, trainable)
+        if not any(norm > 0 for norm in gradients) or after == before:
             raise RuntimeError("LoRA gradients did not change any adapter weights")
-        if _parameter_digest(torch, params) != self._base:
+        if not any(norm > 0 for norm in recurrent_gradients):
+            raise RuntimeError("LoRA training did not backpropagate through a recurrent block")
+        base_after = _parameter_digest(torch, params)
+        if base_after != self._base:
             raise RuntimeError("frozen Huginn base changed during adaptation")
 
         probe_lineage = self.plan["prior_lineage_ids"][0]
@@ -170,13 +231,22 @@ class HuginnContinualRuntime:
         with tempfile.TemporaryDirectory(dir=self.output) as staging:
             artifact = Path(staging) / "artifact"
             model.save_pretrained(artifact, safe_serialization=True)
+            from safetensors.torch import save_file
+
+            save_file({"next_token_logits": self._independent_logits(model, probe_lineage)},
+                      artifact / "independent_probe.safetensors")
             manifest = {
                 "model_id": HUGINN_MODEL_ID, "base_revision": HUGINN_MODEL_REVISION,
                 "base_digest": self._base, "batch": batch, "parent": parent,
                 "plan_digest": self.plan_digest,
                 "dataset_digest": _digest({lid: self.plan["training"][lid] for lid in lineages}),
                 "runtime": {n: importlib.metadata.version(n) for n in ("torch", "transformers", "peft")},
+                **training_measurements,
                 "loss": losses, "clipped_gradient_input_norms": gradients,
+                "recurrent_lora_gradient_max_norms": recurrent_gradients,
+                "gradient_recurrence_steps": [0, self.plan["recurrence_depth"]],
+                "adapter_parameters_before": before, "adapter_parameters_after": after,
+                "base_after_digest": base_after,
                 "probe_digest": sha256_prefixed(probe.encode()),
                 "files": _adapter_files(artifact),
             }
@@ -194,6 +264,13 @@ class HuginnContinualRuntime:
             probe, _, _ = self._generate(base, self.plan["prior_lineage_ids"][0])
             if sha256_prefixed(probe.encode()) != manifest["probe_digest"]:
                 raise RuntimeError("restored Huginn adapter did not reproduce its sealed probe")
+            logits_path = path / "independent_probe.safetensors"
+            if logits_path.exists():
+                from safetensors.torch import load_file
+
+                sealed_logits = load_file(logits_path)["next_token_logits"]
+                logits = self._independent_logits(base, self.plan["prior_lineage_ids"][0])
+                self._torch.testing.assert_close(logits, sealed_logits, atol=0.02, rtol=0.02)
         self._loaded = base
         self._active = adapter
         return adapter
@@ -208,6 +285,27 @@ class HuginnContinualRuntime:
                    {"adapter_digest": adapter, "latency_ms": latency,
                     "base_revision": HUGINN_MODEL_REVISION,
                     "recurrence_depth": self.plan["recurrence_depth"]})
+
+    def measure_base(self, lineage, depth):
+        if self._loaded is None or self._active is not None:
+            self.restore_and_identify(None)
+        return measure_continuation(
+            self._torch, self._tokenizer, self._loaded, self._token_ids(self.plan["tasks"][lineage]["prompt"]),
+            depth=depth, max_new_tokens=self.plan["max_new_tokens"], seed=self.plan["seed"],
+        )
+
+    def qualify_first_batch(self):
+        digest = self.train_immutable("batch_a", None)
+        self.restore_and_identify(digest)
+        _, manifest = self._adapter(digest)
+        if "independent_probe.safetensors" not in manifest["files"]:
+            raise RuntimeError("adapter has no sealed numerical independent probe")
+        return {
+            "adapter_digest": digest, "base_digest": self.base_digest(), "manifest": manifest,
+            "independent_case": self.plan["prior_lineage_ids"][0],
+            "numeric_reload_rtol": 0.02, "numeric_reload_atol": 0.02,
+            "fresh_base_reload_verified": True, "active_adapter_changed": False,
+        }
 
     def record(self, family, result):
         _records(self.output, f"continual-{family}", {"plan_digest": self.plan_digest, "result": result})

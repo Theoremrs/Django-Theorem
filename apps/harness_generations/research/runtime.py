@@ -6,11 +6,12 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 from urllib.parse import quote, urlsplit
 
 import httpx
 
-from ..contract import HUGINN_MODEL_ID, HUGINN_MODEL_REVISION, canonical_json_bytes, sha256_prefixed
+from ..contract_values import HUGINN_MODEL_ID, HUGINN_MODEL_REVISION, canonical_json_bytes, sha256_prefixed
 from .study import Run
 
 
@@ -19,10 +20,19 @@ def _digest(data):
 
 
 def _records(directory, name, payload):
-    with (directory / f"{name}.json").open("x", encoding="utf-8") as output:
-        json.dump(payload, output, sort_keys=True, allow_nan=False)
-        output.flush()
-        os.fsync(output.fileno())
+    # Publish a complete immutable receipt. A process loss cannot leave a partial final file.
+    with tempfile.TemporaryDirectory(dir=directory) as staging:
+        staged = Path(staging) / "receipt"
+        with staged.open("x", encoding="utf-8") as output:
+            json.dump(payload, output, sort_keys=True, allow_nan=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.link(staged, directory / f"{name}.json")
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def _number(value, *, integer=False, lower=0, upper=float("inf")):

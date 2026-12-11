@@ -8,11 +8,17 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 from typing import Any, Literal
 
 from ninja import Schema
 from pydantic import ConfigDict, Field
+
+from .contract_values import (
+    HUGINN_MODEL_ID as HUGINN_MODEL_ID,
+    HUGINN_MODEL_REVISION as HUGINN_MODEL_REVISION,
+    canonical_json_bytes as canonical_json_bytes,
+    sha256_prefixed as sha256_prefixed,
+)
 
 # Exact S0 reconciled external pins (never use floating `latest`).
 DETERMINISTIC_PIN = "theorem.deterministic-text/v1"
@@ -20,22 +26,6 @@ DETERMINISTIC_EVALUATOR = "theorem.duplicate-instructions/v1"
 OPENEVOLVE_PIN = "openevolve==0.4.1"
 DSPY_PIN = "dspy==3.5.0"
 GEPA_PIN = "gepa==0.1.4"
-HUGINN_MODEL_ID = "tomg-group-umd/huginn-0125"
-HUGINN_MODEL_REVISION = "bb6621b65e90b6a4b9b29ef88dc83866d450470c"
-
-
-def sha256_prefixed(payload: bytes) -> str:
-    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
-
-
-def canonical_json_bytes(value: Any) -> bytes:
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
 
 
 def compute_callback_mac(

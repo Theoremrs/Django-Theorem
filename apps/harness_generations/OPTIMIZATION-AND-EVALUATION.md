@@ -61,10 +61,56 @@ provider calls, gain, or worker publication.
 
 ## Research runners
 
-HG-R01/R02 require authorized Huginn runtime/GPU and model pins. R02 takes
-explicit training and independent assessment text and a token cap, checks the
-original base parameters in situ, and compares assessment logits before and
-after reloading onto a fresh pinned base.
+### R01/R02 — Bounded synthetic GPU pilot
+
+Run only on a separately authorized single Linux x86_64 NVIDIA worker. Use
+Python 3.11, an Ampere-or-newer 24 GB-class GPU with native BF16, at least
+32 GiB host RAM, and at least 40 GiB free local storage. Use a CUDA 12.4
+compatible Linux driver, preferably 550.54.14 or newer. The four pinned
+safetensors are 15,645,609,096 bytes (~14.57 GiB), before packages and cache;
+the CPython 3.11 Linux CUDA 12.4 PyTorch wheel alone is ~733 MiB compressed,
+before its NVIDIA runtime dependencies. Prefer staging packages and model
+cache before GPU allocation where the operator can do so. Avoid simultaneous
+model processes.
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cu124 torch==2.6.0
+python -m pip install -r apps/harness_generations/research/requirements-huginn-cu124.txt
+export HF_HOME=/workspace/hf
+./scripts/run-huginn-pilot.sh prepare /workspace/huginn-prepare
+./scripts/run-huginn-pilot.sh both /workspace/huginn-r01-r02
+```
+
+Use a fresh output directory per run, a private persistent artifact mount,
+and GNU `timeout` from coreutils. Preparation downloads only the listed files
+from the exact [Huginn revision](https://huggingface.co/tomg-group-umd/huginn-0125/tree/bb6621b65e90b6a4b9b29ef88dc83866d450470c)
+and verifies safetensor LFS SHA-256 and reviewed remote-code bytes. Runtime
+rechecks them and uses local cache only. Each command has a 900-second wall
+limit. This bounds the executed process, not reservation/idle/transfer costs.
+The infrastructure owner must enforce the approved monetary ceiling,
+retrieve receipts, and terminate the instance on completion or failure.
+See the [CUDA 12.4 driver requirements](https://docs.nvidia.com/cuda/archive/12.4.0/cuda-toolkit-release-notes/index.html#cuda-driver)
+and [PyTorch 2.6.0 wheel instructions](https://pytorch.org/get-started/previous-versions/#v260).
+
+- R01 uses two synthetic snapshots at recurrent depths 2 and 4, each with
+  at most 48 input and eight continuation tokens. It requires a real,
+  non-special continuation after the unchanged prompt prefix. It records
+  synchronized latency, peak CUDA allocation and reservation, token counts,
+  runtime identity and output-contract validity after each case. Fresh
+  requests do not imply persistent hidden state.
+- R02 runs one LoRA step with an independent synthetic probe. The shared
+  trainer explicitly shifts Raven labels and requests a two-step gradient
+  recurrence, checks nonzero adapter gradients in the recurrent block,
+  requires changed adapter weights and an unchanged full base hash, and
+  verifies the saved continuation and numerical probe after reload onto the
+  exact fresh base. This is execution and reload evidence, not model efficacy.
+
+Retain `snapshot.json`, `plan.json`, `runtime.json`, each `r01-*.json`,
+`r02-reload.json`, the digest-named adapter directory, `disposition.json`,
+provider settlement receipts and process logs. Provider spend in the local
+runtime artifact is explicitly unknown until separately settled. Technical
+success alone does not close the live resource-cost oracle, and no result
+changes an active adapter. A timeout or missing disposition is incomplete.
 
 ### R03 — Continual Huginn adaptation
 
