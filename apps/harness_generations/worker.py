@@ -190,7 +190,7 @@ def record_provider_acceptance(job_id: str, result: ProviderAcceptance) -> Harne
         raise ValueError("invalid provider launch token")
     if job.provider_launch_token and job.provider_launch_token != result.launch_token:
         raise ValueError("provider returned conflicting launch tokens")
-    if job.status in TERMINAL - {HarnessExperimentJob.Status.CANCELLED}:
+    if job.status in TERMINAL and not needs_cancelled_settlement(job):
         return job
     if job.provider_launch_token and "candidate_sha256" in job.checkpoint_json:
         if isinstance(result, ProviderLaunchResult) and (

@@ -18,7 +18,7 @@ def test_registered_deterministic_workload_uses_production_task_without_spend(se
     settings.HARNESS_EVOLUTION_PROVIDER_FACTORY = ""
     settings.HARNESS_EVOLUTION_PROFILE_DIR = str(tmp_path)
     tenant = Tenant.objects.create(slug="register-evaluator", display_name="Registered evaluator")
-    events = b'[{"event_type":"RUN.CREATED"},{"event_type":"RUN.CLOSED"}]'
+    events = b'[{"type":"RUN.CREATED"},{"type":"RUN.CLOSED"}]'
     evidence_digest = sha256_prefixed(events)
     (tmp_path / "journal.json").write_bytes(events)
     frozen = {
@@ -156,7 +156,11 @@ def test_local_authorized_inputs_need_no_profile_and_never_appear_in_status(sett
     tenant = Tenant.objects.create(slug="local-registration", display_name="Local registration")
     key = mint_api_key(tenant, scopes=[EVOLUTION_WILDCARD_SCOPE], label="local-registration")
     auth = {"HTTP_AUTHORIZATION": f"Bearer {key.plaintext}"}
-    journal = '[{"event_type":"RUN.CREATED","private":"secret-journal-data"},{"event_type":"RUN.CLOSED"}]'
+    # Exact compact, sorted Rust EventState wire, including the serde "type" field.
+    journal = (
+        '[{"event_id":"e1","payload":{"private":"secret-journal-data"},"run_id":"r","seq":1,"type":"RUN.CREATED"},'
+        '{"event_id":"e2","payload":{},"run_id":"r","seq":2,"type":"RUN.CLOSED"}]'
+    )
     objective_digest = "sha256:" + "b" * 64
     manifest = {
         "experiment_id": "local-registration",
@@ -197,7 +201,7 @@ def test_local_authorized_inputs_need_no_profile_and_never_appear_in_status(sett
     hosted = dict(manifest["objective"], requested_locality="hosted_control_plane")
     assert submit({"locality": "hosted_control_plane", "objective": hosted}).status_code == 403
     assert submit({"local_inputs": {**inputs, "journals": {"xp": journal + " "}}}).status_code == 422
-    oversized_journal = json.dumps([{"event_type": "RUN.CLOSED", "data": "x" * (256 * 1024)}])
+    oversized_journal = json.dumps([{"type": "RUN.CLOSED", "data": "x" * (256 * 1024)}])
     assert submit({
         "pinned_source_digests": {"xp": sha256_prefixed(oversized_journal.encode())},
         "local_inputs": {**inputs, "journals": {"xp": oversized_journal}},
@@ -219,3 +223,20 @@ def test_local_authorized_inputs_need_no_profile_and_never_appear_in_status(sett
     assert artifact.json()["receipt"]["source_event_count"] == 2
     assert artifact.json()["replacement_text"] == "Check sources.\nKeep attribution."
     assert b"secret-journal-data" not in artifact.content
+
+    cancel_url = f"{url}local-registration/cancel/"
+    for _ in range(2):
+        cancellation = client.post(cancel_url, data=json.dumps({"reason": "source retired"}),
+                                   content_type="application/json", **auth)
+        assert cancellation.status_code == 200
+        assert cancellation.json()["status"] == "cancelled"
+        assert cancellation.json()["manifest_digest"] == manifest["manifest_digest"]
+        assert cancellation.json()["budget_spent_units"] == 0.0
+    retired = HarnessExperimentJob.objects.get(pk=job_id)
+    assert retired.local_inputs_json is None
+    assert retired.checkpoint_json == {}
+    assert retired.artifacts.get().quarantined
+    assert client.get(f"/api/v1/harness-generations/artifacts/{retired.artifact_handle}/", **auth).status_code in (403, 404)
+    assert submit({}).json()["status"] == "cancelled"
+    retired.refresh_from_db()
+    assert retired.local_inputs_json is None

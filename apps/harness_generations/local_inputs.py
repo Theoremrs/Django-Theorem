@@ -36,7 +36,7 @@ def terminal_journal_count(source_digests: dict[str, str], inputs: dict[str, byt
         events = json.loads(raw)
         if not isinstance(events, list) or not events or any(not isinstance(event, dict) for event in events):
             raise ValueError("terminal journal must be a non-empty event array")
-        event_types = [event.get("event_type") for event in events]
+        event_types = [event.get("type") for event in events]
         if any(not isinstance(kind, str) for kind in event_types):
             raise ValueError("terminal journal contains an invalid event type")
         if event_types[-1] not in terminal or terminal.intersection(event_types[:-1]):

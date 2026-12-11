@@ -33,7 +33,6 @@ from apps.harness_generations.models import (
     HarnessImmutableArtifact,
 )
 from apps.harness_generations.tasks import enqueue_experiment
-from apps.harness_generations.worker import TERMINAL
 from apps.keys.auth import (
     EVOLUTION_CANCEL_SCOPE,
     EVOLUTION_READ_SCOPE,
@@ -94,6 +93,14 @@ def _validate_frozen_objective(body: ExperimentSubmitSchema) -> bool:
         return len(canonical_json_bytes(objective)) <= 64 * 1024
     except (ValueError, RecursionError, UnicodeError):
         return False
+
+
+def _same_local_inputs(job: HarnessExperimentJob, requested: dict | None) -> bool:
+    if job.retired_local_inputs_sha256:
+        return requested is not None and (
+            sha256_prefixed(canonical_json_bytes(requested)) == job.retired_local_inputs_sha256
+        )
+    return job.local_inputs_json == requested
 
 
 @router.post(
@@ -186,8 +193,12 @@ def submit_experiment(request: HttpRequest, body: ExperimentSubmitSchema):
                 detail=f"experiment `{body.experiment_id}` already exists for this tenant",
             )
         if not created and (
-            any(getattr(job, key) != value for key, value in fields.items() if key != "objective_json")
+            any(
+                getattr(job, key) != value for key, value in fields.items()
+                if key not in {"objective_json", "local_inputs_json"}
+            )
             or canonical_json_bytes(job.objective_json) != canonical_json_bytes(body.objective)
+            or not _same_local_inputs(job, fields["local_inputs_json"])
         ):
             return 409, ErrorRefusalSchema(
                 code="idempotency_conflict",
@@ -237,13 +248,39 @@ def cancel_experiment(
                 code="experiment_not_found",
                 detail=f"experiment `{experiment_id}` not found",
             )
-        if job.status not in TERMINAL:
-            job.status = HarnessExperimentJob.Status.CANCELLED
-            job.error_detail = body.reason
-            job.save(update_fields=["status", "error_detail", "updated_at"])
-            if job.launch_claimed_at and job.budget_spent_units is None:
-                transaction.on_commit(lambda: enqueue_experiment(str(job.pk)), robust=True)
+        _cancel_and_revoke(job, body.reason)
         return 200, _serialize_job(job)
+
+
+def _cancel_and_revoke(job: HarnessExperimentJob, reason: str) -> None:
+    # The caller holds the same row lock used by provider checkpoint and publication.
+    status = HarnessExperimentJob.Status
+    changes = []
+    if job.status != status.CANCELLED:
+        if (
+            job.status == status.QUEUED and job.launch_claimed_at is None
+            and job.launch_count == 0 and not job.provider_launch_token
+            and job.budget_spent_units is None
+        ):
+            job.budget_spent_units = 0.0
+            changes.append("budget_spent_units")
+        job.status = status.CANCELLED
+        job.error_detail = reason
+        changes.extend(["status", "error_detail"])
+    if job.local_inputs_json is not None:
+        job.retired_local_inputs_sha256 = sha256_prefixed(canonical_json_bytes(job.local_inputs_json))
+        job.local_inputs_json = None
+        changes.extend(["retired_local_inputs_sha256", "local_inputs_json"])
+    if job.checkpoint_json:
+        job.checkpoint_json = {}
+        changes.append("checkpoint_json")
+    HarnessImmutableArtifact.objects.filter(job=job, quarantined=False).update(
+        quarantined=True, quarantine_reason=reason,
+    )
+    if changes:
+        job.save(update_fields=[*changes, "updated_at"])
+    if job.launch_claimed_at and job.budget_spent_units is None:
+        transaction.on_commit(lambda: enqueue_experiment(str(job.pk)), robust=True)
 
 
 @router.get("/artifacts/{handle}/")

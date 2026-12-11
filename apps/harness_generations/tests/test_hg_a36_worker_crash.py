@@ -239,3 +239,58 @@ def test_hg_a36_duplicate_delivery_while_first_provider_call_is_in_flight():
             finish.set()
         assert first.result(timeout=10).status == "completed"
     assert provider.billable_launches == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_scoped_cancel_erases_pending_inputs_and_rejects_late_publication(settings):
+    from django.test import Client
+
+    from apps.keys.auth import EVOLUTION_WILDCARD_SCOPE
+    from apps.keys.mint import mint_api_key
+
+    settings.ROOT_URLCONF = "apps.harness_generations.urls"
+    tenant = Tenant.objects.create(slug="cancel-retention", display_name="Cancel retention")
+    key = mint_api_key(tenant, scopes=[EVOLUTION_WILDCARD_SCOPE], label="cancel retention")
+    client = Client()
+    provider = StrictBillingProvider(b'{"candidate":"discard-after-retention"}')
+
+    def cancel(job):
+        response = client.post(
+            f"/api/v1/harness-generations/experiments/{job.experiment_id}/cancel/",
+            data=json.dumps({"reason": "source retired"}),
+            content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {key.plaintext}",
+        )
+        assert response.status_code == 200
+        assert response.json()["status"] == "cancelled"
+        assert response.json()["manifest_digest"] == job.manifest_digest
+        return response.json()
+
+    queued = _create_job(tenant, "queued-retention")
+    queued.local_inputs_json = {"private": "pending-journal"}
+    queued.save(update_fields=["local_inputs_json"])
+    assert cancel(queued)["budget_spent_units"] == 0.0
+    queued.refresh_from_db()
+    assert queued.local_inputs_json is None
+    assert queued.launch_count == 0
+    execute_experiment_job(str(queued.pk), provider)
+    assert provider.billable_launches == 0
+
+    quarantined = _create_job(tenant, "prior-quarantine")
+    quarantined.status = "quarantined"
+    quarantined.local_inputs_json = {"private": "quarantined-journal"}
+    quarantined.budget_spent_units = 4.0
+    quarantined.save(update_fields=["status", "local_inputs_json", "budget_spent_units"])
+    assert cancel(quarantined)["budget_spent_units"] == 4.0
+    quarantined.refresh_from_db()
+    assert quarantined.local_inputs_json is None
+
+    late = _create_job(tenant, "late-production-publish")
+    late.local_inputs_json = {"private": "journal-purged-before-publish"}
+    late.save(update_fields=["local_inputs_json"])
+    settled = execute_experiment_job(str(late.pk), provider, on_before_publish=cancel)
+    assert settled.status == "cancelled"
+    assert settled.budget_spent_units == 2.5
+    assert settled.local_inputs_json is None
+    assert settled.checkpoint_json == {}
+    assert settled.artifacts.count() == 0
+    assert provider.billable_launches == 1

@@ -190,6 +190,7 @@ def test_worker_process_and_broker_crashes_reconcile_without_relaunch(isolated_p
         )
         assert response.status_code == 200
         assert response.json()["status"] == "cancelled"
+        assert response.json()["budget_spent_units"] is None
 
     # Queue a real production reconciliation task, then abruptly restart the broker itself.
     processes.send(SWEEP)
