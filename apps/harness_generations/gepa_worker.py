@@ -173,7 +173,10 @@ def run_live_gepa(
 
     def metric(gold, prediction, trace=None, pred_name=None, pred_trace=None):
         nonlocal feedback_count
-        feedback_count += 1
+        # GEPA calls the same metric for scoring and predictor-specific
+        # diagnostics. A validation score alone is no evidence of reflection.
+        if pred_name is not None and pred_trace is not None:
+            feedback_count += 1
         matches = prediction.answer.strip() == gold.answer.strip()
         return dspy.Prediction(score=float(matches), feedback=gold.diagnostic)
 
@@ -181,12 +184,25 @@ def run_live_gepa(
     student = dspy.Predict(signature)
     optimizer = dspy.GEPA(
         metric=metric, reflection_lm=reflection_lm,
-        max_metric_calls=max_metric_calls, num_threads=1, seed=seed,
+        max_metric_calls=max_metric_calls, num_threads=1, seed=seed, track_stats=True,
     )
     with dspy.context(lm=task_lm):
         optimized = optimizer.compile(student, trainset=examples(training), valset=examples(validation))
     parent = {"schema": "theorem.semantic-text/v1", "instructions": instructions}
     candidate = {**parent, "instructions": optimized.signature.instructions}
+    stats = optimized.detailed_results
+    population = [
+        {
+            "digest": sha256_prefixed(canonical_json_bytes({
+                **parent, "instructions": program.signature.instructions,
+            })),
+            "parents": parents,
+            "validation_score": score,
+        }
+        for program, parents, score in zip(
+            stats.candidates, stats.parents, stats.val_aggregate_scores, strict=True,
+        )
+    ]
     receipt = package_semantic_candidate_receipt(
         experiment_id=experiment_id, dspy_version=dspy_version, gepa_version=gepa_version,
         parent_program=parent, candidate_program=candidate, split=split,
@@ -202,5 +218,8 @@ def run_live_gepa(
             "max_metric_calls": max_metric_calls,
             "seed": seed,
             "selected_revision": receipt.candidate_program_digest,
+            "selection": stats.best_idx,
+            "population": population,
+            "metric_calls": stats.total_metric_calls,
         },
     )

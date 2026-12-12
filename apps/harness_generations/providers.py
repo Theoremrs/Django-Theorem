@@ -8,20 +8,31 @@ import logging
 import math
 import re
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from django.conf import settings
 from django.db import transaction
 from django.utils.module_loading import import_string
 
 from .contract import (
-    DETERMINISTIC_EVALUATOR, DETERMINISTIC_PIN, DSPY_PIN, GEPA_PIN, OPENEVOLVE_PIN,
-    LocalInputsSchema, canonical_json_bytes, sha256_prefixed,
+    DETERMINISTIC_EVALUATOR,
+    DETERMINISTIC_PIN,
+    DSPY_PIN,
+    GEPA_PIN,
+    OPENEVOLVE_PIN,
+    LocalInputsSchema,
+    canonical_json_bytes,
+    sha256_prefixed,
+)
+from .gepa_worker import (
+    SemanticCorpusSplit,
+    run_live_gepa,
+    verify_installed_dspy_gepa_pins,
 )
 from .local_inputs import prepare_local_inputs, terminal_journal_count
-from .gepa_worker import SemanticCorpusSplit, run_live_gepa, verify_installed_dspy_gepa_pins
 from .models import HarnessExperimentJob
 from .openevolve_adapter import run_live_openevolve, verify_installed_openevolve_pin
 from .sandbox import export_structural_output_policy
@@ -238,16 +249,30 @@ class RegisteredOptimizerProvider:
             )
             evaluator.write_bytes(self.inputs["search_evaluator"])
             config.write_bytes(self.access.openevolve_config)
-            receipt = asyncio.run(run_live_openevolve(
-                initial_program_path=initial,
-                evaluator_path=evaluator,
-                search_payload=json.loads(self.inputs["search_corpus"]),
-                config_path=config,
-                output_dir=root / "population",
-                iterations=_bounded_limit(self.profile, "iterations", 50),
-                read_provider_cost=self.access.read_settled_cost,
-                timeout_seconds=timeout,
-            ))
+            iterations, restart = _structural_limits(self.profile)
+            arguments = {
+                "initial_program_path": initial,
+                "evaluator_path": evaluator,
+                "search_payload": json.loads(self.inputs["search_corpus"]),
+                "config_path": config,
+                "output_dir": root / "population",
+                "read_provider_cost": self.access.read_settled_cost,
+                "timeout_seconds": timeout,
+            }
+            if restart is None:
+                receipt = asyncio.run(run_live_openevolve(**arguments, iterations=iterations))
+            else:
+                first = asyncio.run(run_live_openevolve(**arguments, iterations=restart))
+                checkpoint = root / "population" / "checkpoints" / f"checkpoint_{restart}"
+                receipt = asyncio.run(run_live_openevolve(
+                    **arguments, iterations=iterations - restart, checkpoint_path=checkpoint,
+                ))
+                receipt["resumed_checkpoint"] = {
+                    "iteration": restart,
+                    "population": first["population"],
+                    "best_program_id": first["best_program_id"],
+                    "metadata_digest": sha256_prefixed((checkpoint / "metadata.json").read_bytes()),
+                }
         best = next((c for c in receipt["population"] if c["id"] == receipt["best_program_id"]), None)
         if best is None:
             raise ValueError("structural optimization returned no sandbox-accepted candidate")
@@ -281,6 +306,58 @@ def _local_candidate_provider(job: HarnessExperimentJob) -> RegisteredOptimizerP
     return RegisteredOptimizerProvider({"component_id": local_inputs.component_id}, inputs, None, event_count)
 
 
+def _structural_limits(profile: dict) -> tuple[int, int | None]:
+    total = _bounded_limit(profile, "iterations", 50)
+    if profile.get("restart_after") is None:
+        return total, None
+    return total, _bounded_limit(profile, "restart_after", total - 1)
+
+
+def _live_access(job: HarnessExperimentJob, profile: dict) -> OptimizerAccess | None:
+    if job.locality != "hosted_control_plane":
+        return None
+    if job.optimizer_pin == SEMANTIC_PIN:
+        if job.purpose != "semantic_prompt_optimization":
+            return None
+        access = _authorize_live_optimizer(job)
+        if not access or not access.task_lm or not access.reflection_lm:
+            return None
+        verify_installed_dspy_gepa_pins()
+        return access
+    if job.optimizer_pin == OPENEVOLVE_PIN:
+        return _structural_access(job, profile)
+    return None
+
+
+def _structural_access(job: HarnessExperimentJob, profile: dict) -> OptimizerAccess | None:
+    if (job.purpose != "hosted_structural_optimization"
+            or profile["component_id"] != "turn-output-policy"
+            or profile["component_role"] != "foreground-output-policy"):
+        return None
+    _structural_limits(profile)
+    access = _authorize_live_optimizer(job)
+    if not access or not access.openevolve_config:
+        return None
+    if profile.get("optimizer_config_digest") != sha256_prefixed(access.openevolve_config):
+        return None
+    verify_installed_openevolve_pin()
+    return access
+
+
+def _profile_provider(job: HarnessExperimentJob, root: Path) -> RegisteredOptimizerProvider | None:
+    profile = _load_profile(job, root)
+    if profile is None:
+        return None
+    inputs = _load_inputs(root, profile["files"])
+    if job.optimizer_pin == DETERMINISTIC_PIN:
+        if job.evaluator_pin != DETERMINISTIC_EVALUATOR:
+            return None
+        count = terminal_journal_count(job.pinned_source_digests_json, inputs)
+        return RegisteredOptimizerProvider(profile, inputs, None, count)
+    access = _live_access(job, profile)
+    return RegisteredOptimizerProvider(profile, inputs, access) if access else None
+
+
 def registered_provider(job: HarnessExperimentJob) -> RegisteredOptimizerProvider | None:
     if job.local_inputs_json is not None:
         try:
@@ -294,41 +371,7 @@ def registered_provider(job: HarnessExperimentJob) -> RegisteredOptimizerProvide
     if job.locality == "local_only" and not settings.HARNESS_EVOLUTION_LOCAL_DEPLOYMENT:
         return None
     try:
-        root = Path(root_setting).resolve(strict=True)
-        profile = _load_profile(job, root)
-        if profile is None:
-            return None
-        inputs = _load_inputs(root, profile["files"])
-        optimizer = job.optimizer_pin
-        access = None
-        source_event_count = 0
-        if optimizer == DETERMINISTIC_PIN:
-            if job.evaluator_pin != DETERMINISTIC_EVALUATOR:
-                return None
-            source_event_count = terminal_journal_count(job.pinned_source_digests_json, inputs)
-        elif optimizer in {SEMANTIC_PIN, OPENEVOLVE_PIN}:
-            if job.locality == "local_only":
-                return None  # live model traffic requires a separately authorized locality
-            access = _authorize_live_optimizer(job)
-            if access is None:
-                return None
-            if optimizer == SEMANTIC_PIN:
-                if job.purpose != "semantic_prompt_optimization" or not access.task_lm or not access.reflection_lm:
-                    return None
-                verify_installed_dspy_gepa_pins()
-            else:
-                if (
-                    job.purpose != "hosted_structural_optimization"
-                    or profile["component_id"] != "turn-output-policy"
-                    or profile["component_role"] != "foreground-output-policy"
-                    or not access.openevolve_config
-                    or profile.get("optimizer_config_digest") != sha256_prefixed(access.openevolve_config)
-                ):
-                    return None
-                verify_installed_openevolve_pin()
-        else:
-            return None
-        return RegisteredOptimizerProvider(profile, inputs, access, source_event_count)
+        return _profile_provider(job, Path(root_setting).resolve(strict=True))
     except FileNotFoundError:
         return None
     except (ValueError, TypeError, KeyError, OSError, RuntimeError, ImportError):

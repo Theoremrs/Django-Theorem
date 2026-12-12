@@ -240,3 +240,64 @@ def test_local_authorized_inputs_need_no_profile_and_never_appear_in_status(sett
     assert submit({}).json()["status"] == "cancelled"
     retired.refresh_from_db()
     assert retired.local_inputs_json is None
+
+
+@pytest.mark.parametrize("split", [True, 0, 3, 4])
+def test_invalid_restart_refused_before_provider_access(split, settings, monkeypatch, tmp_path):
+    """A split must leave at least one mutation on each side of the checkpoint."""
+    from types import SimpleNamespace
+
+    from apps.harness_generations import providers
+
+    settings.HARNESS_EVOLUTION_PROFILE_DIR = str(tmp_path)
+    profile = {
+        "component_id": "turn-output-policy", "component_role": "foreground-output-policy",
+        "files": {}, "iterations": 3, "restart_after": split,
+    }
+    monkeypatch.setattr(providers, "_load_profile", lambda job, root: profile)
+    monkeypatch.setattr(providers, "_authorize_live_optimizer", lambda job: pytest.fail("access requested"))
+    job = SimpleNamespace(
+        pk="blocked", local_inputs_json=None, locality="hosted_control_plane",
+        optimizer_pin=providers.OPENEVOLVE_PIN, purpose="hosted_structural_optimization",
+    )
+    assert providers.registered_provider(job) is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_structural_result_waits_for_cost_without_repeating_search(monkeypatch):
+    from apps.harness_generations import providers
+    from apps.harness_generations.worker import execute_experiment_job
+
+    tenant = Tenant.objects.create(slug="delayed-meter", display_name="Delayed metering")
+    job = HarnessExperimentJob.objects.create(
+        tenant=tenant, experiment_id="delayed", idempotency_key="delayed",
+        harness_id="synthetic", manifest_digest="sha256:" + "1" * 64,
+        incumbent_composition_digest="sha256:" + "2" * 64,
+        objective_digest="sha256:" + "3" * 64, incumbent_ordinal=1,
+        evaluator_pin="search", optimizer_pin=providers.OPENEVOLVE_PIN, budget_ceiling_units=1,
+    )
+    token = str(job.pk)
+    calls = []
+    costs = iter([None, 0.25])
+
+    def search(self):
+        calls.append(token)
+        return "structural_output_policy", '{"proposal":1}', {"external_cost_units": None}
+
+    monkeypatch.setattr(providers.RegisteredOptimizerProvider, "_structural", search)
+    provider = providers.RegisteredOptimizerProvider(
+        {"component_id": "turn-output-policy"}, {},
+        providers.OptimizerAccess(token, 1.0, {}, lambda: next(costs)),
+    )
+    for _ in range(2):
+        pending = execute_experiment_job(token, provider)
+        assert pending.budget_spent_units is None
+        assert not pending.artifacts.exists()
+    assert provider.poll_existing("another-job") is None
+    completed = execute_experiment_job(token, provider)
+    assert completed.status == "completed"
+    assert calls == [token] and completed.launch_count == 1
+    assert completed.budget_spent_units == 0.25
+    artifact = json.loads(bytes(completed.artifacts.get().payload_bytes))
+    assert artifact["receipt"]["external_cost_units"] == 0.25
+    assert artifact["replacement_text"] == '{"proposal":1}'

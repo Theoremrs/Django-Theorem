@@ -8,18 +8,29 @@ and calls actual installed `openevolve==0.4.1` for live-optimizer runs.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
 import json
 import math
+import os
 import re
+import signal
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from apps.harness_generations.contract import OPENEVOLVE_PIN, canonical_json_bytes, sha256_prefixed
-from apps.harness_generations.sandbox import SandboxEvaluationResult, run_sandboxed_evaluation
+from apps.harness_generations.contract import (
+    OPENEVOLVE_PIN,
+    canonical_json_bytes,
+    sha256_prefixed,
+)
+from apps.harness_generations.sandbox import (
+    SandboxEvaluationResult,
+    run_sandboxed_evaluation,
+)
 
 EVOLVE_START = "# EVOLVE-BLOCK-START"
 EVOLVE_END = "# EVOLVE-BLOCK-END"
@@ -216,6 +227,48 @@ def score_search_candidate(
     return {"combined_score": result.score, "accepted": 1.0}
 
 
+def _pin_search(output_dir: Path, checkpoint_path: Path | None, provenance: dict) -> None:
+    pin_path = output_dir / "theorem-search-pins.json"
+    if checkpoint_path is None:
+        with pin_path.open("xb") as f:
+            f.write(canonical_json_bytes(provenance))
+    elif (
+        not checkpoint_path.is_dir()
+        or not checkpoint_path.resolve().is_relative_to((output_dir / "checkpoints").resolve())
+        or pin_path.read_bytes() != canonical_json_bytes(provenance)
+    ):
+        raise ValueError("checkpoint does not match the pinned experiment output and provenance")
+
+
+async def _run_controller(
+    initial_program_path: Path, bridge: Path, config_path: Path,
+    output_dir: Path, iterations: int, checkpoint_path: Path | None,
+) -> dict:
+    result = bridge.with_name("result.json")
+    # A dedicated interpreter owns controller signals and multiprocessing.
+    # Pass only the operator's private config path, never the web worker's
+    # secrets or environment. The generated bridge configures its sandbox.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "apps.harness_generations.openevolve_process",
+        str(initial_program_path), str(bridge), str(config_path), str(output_dir),
+        str(iterations), str(checkpoint_path or ""), str(result),
+        env={key: os.environ[key] for key in ("PATH", "PYTHONPATH") if key in os.environ},
+        start_new_session=True,
+    )
+    try:
+        async with asyncio.timeout(min(1500, 300 * iterations)):
+            if await process.wait():
+                raise LiveOptimizerUnavailableError("OpenEvolve controller failed")
+    finally:
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.wait()
+    return json.loads(result.read_bytes())
+
+
 async def run_live_openevolve(
     *,
     initial_program_path: Path,
@@ -232,8 +285,7 @@ async def run_live_openevolve(
     if iterations < 1 or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("positive iteration and sandbox time limits are required")
     version = verify_installed_openevolve_pin()
-    from openevolve import OpenEvolve
-    from openevolve.config import load_config
+    from django.conf import settings
 
     base = initial_program_path.read_text(encoding="utf-8")
     evaluator = evaluator_path.read_text(encoding="utf-8")
@@ -248,20 +300,16 @@ async def run_live_openevolve(
         "search_corpus_digest": sha256_prefixed(canonical_json_bytes(search_payload)),
         "config_digest": sha256_prefixed(config_path.read_bytes()),
     }
-    pin_path = output_dir / "theorem-search-pins.json"
-    if checkpoint_path is None:
-        with pin_path.open("xb") as f:
-            f.write(canonical_json_bytes(provenance))
-    elif (
-        not checkpoint_path.is_dir()
-        or not checkpoint_path.resolve().is_relative_to((output_dir / "checkpoints").resolve())
-        or pin_path.read_bytes() != canonical_json_bytes(provenance)
-    ):
-        raise ValueError("checkpoint does not match the pinned experiment output and provenance")
+    _pin_search(output_dir, checkpoint_path, provenance)
 
     with tempfile.TemporaryDirectory(prefix="theorem-search-evaluator-") as directory:
         bridge = Path(directory) / "bridge.py"
         bridge.write_text(
+            "from django.conf import settings\n"
+            "if not settings.configured:\n"
+            f"    settings.configure(HARNESS_EVOLUTION_SANDBOX_IMAGE={settings.HARNESS_EVOLUTION_SANDBOX_IMAGE!r}, "
+            f"HARNESS_EVOLUTION_SANDBOX_DOCKER_BIN={settings.HARNESS_EVOLUTION_SANDBOX_DOCKER_BIN!r}, "
+            f"HARNESS_EVOLUTION_SANDBOX_SOCKET={settings.HARNESS_EVOLUTION_SANDBOX_SOCKET!r})\n"
             "from apps.harness_generations.openevolve_adapter import score_search_candidate\n"
             "def evaluate(path):\n"
             f"    return score_search_candidate(path, {base!r}, {evaluator!r}, "
@@ -283,21 +331,19 @@ async def run_live_openevolve(
         if alternatives[0]["search_metrics"]["accepted"] != 1.0:
             raise LiveOptimizerUnavailableError("incumbent could not run in the protected search sandbox")
 
-        evo = OpenEvolve(initial_program_path=str(initial_program_path), evaluation_file=str(bridge),
-                         config=load_config(config_path), output_dir=str(output_dir))
-        best = await evo.run(iterations=iterations,
-                             checkpoint_path=str(checkpoint_path) if checkpoint_path else None)
+        data = await _run_controller(
+            initial_program_path, bridge, config_path, output_dir, iterations, checkpoint_path,
+        )
     population = [
-        {"id": program.id, "parent_id": program.parent_id, "source": program.code,
-         "source_digest": sha256_prefixed(program.code.encode()), "search_metrics": program.metrics}
-        for program in evo.database.programs.values()
-        if program.metrics.get("accepted") == 1.0
-        and verify_immutable_regions_preserved(base, program.code)
+        {**program, "source_digest": sha256_prefixed(program["source"].encode())}
+        for program in data["population"]
+        if verify_immutable_regions_preserved(base, program["source"])
     ]
+    best = data["best"]
     return {
         **provenance,
         "optimizer_pin": f"openevolve=={version}",
-        "best_program_id": best.id if best and any(p["id"] == best.id for p in population) else None,
+        "best_program_id": best if best in {p["id"] for p in population} else None,
         "population": population,
         "alternatives": alternatives,
         "external_cost_units": read_provider_cost(),

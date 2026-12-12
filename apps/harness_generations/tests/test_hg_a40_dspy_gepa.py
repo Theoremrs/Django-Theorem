@@ -4,9 +4,9 @@ and strictly env-gated live optimizer qualification.
 
 from __future__ import annotations
 
-import os
 import json
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -127,6 +127,38 @@ def test_pinned_gepa_compile_with_offline_lm_fixture():
         reflection_lm=DummyLM([{}]), read_provider_cost=lambda: None,
         max_metric_calls=4, seed=1,
     )
-    assert receipt.feedback_diagnostics_consumed == 4
+    # Perfect smoke examples produce four metric scores without a reflection pass.
+    assert receipt.feedback_diagnostics_consumed == 0
     assert receipt.external_cost_units is None
     assert receipt.assessment_corpus_withheld and not receipt.auto_activated
+    provenance = receipt.search_provenance
+    assert provenance["selection"] == 0
+    assert provenance["population"] == [{
+        "digest": receipt.parent_program_digest,
+        "parents": [None],
+        "validation_score": 1.0,
+    }]
+    assert provenance["metric_calls"] == 4
+
+
+def test_pinned_gepa_counts_only_predictor_feedback_offline():
+    """The same wrong output is evaluated before, during and after reflection."""
+    pytest.importorskip("dspy")
+    pytest.importorskip("gepa")
+    from dspy.utils import DummyLM
+
+    split = SemanticCorpusSplit(frozenset({"train"}), frozenset({"val"}), frozenset({"holdout"}))
+    rows = {
+        i: {"causal_lineage_id": i, "question": i, "answer": "ok", "diagnostic": "fixture"}
+        for i in ("train", "val")
+    }
+    reflection = DummyLM([{"new_instruction": "Answer correctly."}])
+    receipt = run_live_gepa(
+        experiment_id="offline-reflection", instructions="Answer.", split=split,
+        examples_by_lineage=rows, task_lm=DummyLM([{"answer": "wrong"}] * 10),
+        reflection_lm=reflection, read_provider_cost=lambda: None,
+        max_metric_calls=4, seed=1,
+    )
+    assert len(reflection.history) == 1
+    assert receipt.feedback_diagnostics_consumed == 3
+    assert receipt.search_provenance["population"][0]["validation_score"] == 0
