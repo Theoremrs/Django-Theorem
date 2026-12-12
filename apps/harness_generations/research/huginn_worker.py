@@ -5,13 +5,15 @@ listener, with no Django settings, database, tool executor or model fallback.
 """
 
 import argparse
-from collections import Counter
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import select
 import time
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 from ..contract_values import HUGINN_MODEL_ID, HUGINN_MODEL_REVISION, sha256_prefixed
+from .investigation import Investigator, action_selector, probe_catalog
 
 PROTOCOL = "theorem.huginn.observation.v1"
 
@@ -130,12 +132,20 @@ class _Handler(BaseHTTPRequestHandler):
         if stopped():
             return
         try:
-            text = self.server.generate(
-                prompt, body["max_recurrence_depth"], body["max_output_tokens"], stopped,
-            ) if prompt else ""
+            if self.server.investigator is not None and prompt:
+                result = self.server.investigator.investigate(
+                    observation, json.loads(observation["summary"]), body["max_recurrence_depth"],
+                    body["max_output_tokens"], stopped,
+                )
+                finding = _verified_result(observation, result) if result else None
+            else:
+                text = self.server.generate(
+                    prompt, body["max_recurrence_depth"], body["max_output_tokens"], stopped,
+                ) if prompt else ""
+                finding = _finding(observation, text, prompt)
             if stopped():
                 return
-            payload = json.dumps(_finding(observation, text, prompt)).encode()
+            payload = json.dumps(finding).encode()
         except Exception:
             # Inference errors are not advice. Do not put model inputs on the wire.
             self.send_error(503)
@@ -147,11 +157,29 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def local_server(port, tenant, generate):
+def _verified_result(obs, result):
+    source = result.source
+    finding = _finding(obs, f"{result.operation}: {result.fact}", "")
+    if finding:
+        finding.update(
+            kind="test_criticism", evidence_refs=[source.ref],
+            suggested_investigation=json.dumps({"source_sha256": source.digest, "operation": result.operation}),
+        )
+    return finding
+
+
+class _Worker(HTTPServer):
+    def service_actions(self):
+        if self.investigator is not None:
+            self.investigator.expire()
+
+
+def local_server(port, tenant, generate, *, choose=None, checks=None):
     if not tenant.strip():
         raise ValueError("tenant required")
     # HTTPServer handles one request at a time. No thread queue holding GPU jobs.
-    server = HTTPServer(("127.0.0.1", port), _Handler)
+    server = _Worker(("127.0.0.1", port), _Handler)
+    server.investigator = Investigator(choose, checks) if choose else None
     server.tenant = tenant
     server.generate = generate
     return server
@@ -202,8 +230,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--port", type=int, default=18461)
+    parser.add_argument("--investigate", action="store_true")
+    parser.add_argument("--probe-manifest", type=Path)
     args = parser.parse_args()
-    with local_server(args.port, args.tenant, _load()) as server:
+    checks = None
+    if args.probe_manifest:
+        if not args.investigate:
+            parser.error("--probe-manifest requires --investigate")
+        from ..sandbox import IsolatedPython
+        checks = probe_catalog(args.probe_manifest, IsolatedPython.configured())
+    generate = _load()
+    choose = action_selector(*generate.args) if args.investigate else None
+    with local_server(args.port, args.tenant, generate, choose=choose, checks=checks) as server:
         server.serve_forever()
 
 
