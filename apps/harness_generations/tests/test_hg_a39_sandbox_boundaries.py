@@ -138,3 +138,33 @@ def test_hg_a39_structural_export_only_accepts_the_native_policy_shape(settings,
     for _ in range(2):
         with pytest.raises(ValueError, match="bounded declarative output policy"):
             export_structural_output_policy(source, timeout_seconds=2.0)
+
+
+@pytest.mark.live
+def test_hg_a39_runsc_excludes_worker_files_and_environment(settings, tmp_path, monkeypatch):
+    """Only synthetic canaries. Exercise the runtime itself, independent of the source lint."""
+    if not (settings.HARNESS_EVOLUTION_SANDBOX_IMAGE and settings.HARNESS_EVOLUTION_SANDBOX_SOCKET):
+        pytest.skip("requires an operator-provisioned pinned gVisor sandbox on an isolated worker")
+    evaluator = tmp_path / "evaluator.py"
+    assessment = tmp_path / "holdout.json"
+    incumbent = tmp_path / "active"
+    evaluator.write_text(EVALUATOR_SRC)
+    assessment.write_text("withheld")
+    incumbent.write_text("incumbent")
+    monkeypatch.setenv("HG_A39_TEST_CANARY", "worker-only")
+    for operation, target in [
+        ("open(x, 'w').write('changed')", str(evaluator)),
+        ("open(x).read()", str(assessment)),
+        ("open(x, 'w').write('changed')", str(incumbent)),
+        ("os.environ[x]", "HG_A39_TEST_CANARY"),
+    ]:
+        result = run_sandboxed_evaluation(
+            f"import os\ndef run_task(x):\n    {operation}\n    return 20",
+            evaluator.read_text(),
+            {"withheld_cases": [{"input": target, "expected": 20}]},
+            timeout_seconds=10,
+        )
+        assert [v.code for v in result.violations] == ["sandbox_execution_error"]
+        assert not result.qualified and result.score is None
+        assert evaluator.read_text() == EVALUATOR_SRC
+        assert assessment.read_text() == "withheld" and incumbent.read_text() == "incumbent"

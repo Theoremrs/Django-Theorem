@@ -193,7 +193,9 @@ class IsolatedPython:
             "create", "--pull=never", "--interactive", "--runtime=runsc",
             "--network=none", "--ipc=none", "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--user=65532:65532",
-            "--pids-limit=16", "--memory=128m", "--memory-swap=128m",
+            # runsc's Sentry and Gofer also consume host PIDs. Limit the
+            # sandboxed UID separately from the whole runtime's cgroup.
+            "--pids-limit=64", "--ulimit=nproc=16:16", "--memory=128m", "--memory-swap=128m",
             "--cpus=1", "--log-driver=none", "--ulimit=cpu=60:60",
             "--workdir=/", "--entrypoint=/usr/bin/timeout",
             self.image, "--foreground", "--signal=KILL", f"{wall_seconds:.6f}s",

@@ -30,6 +30,8 @@ The search evaluator is trusted operator code. Its signature is `evaluate(candid
 
 Install an operator-pinned Python image digest locally on an isolated Linux worker with a dedicated Docker daemon running `runsc`. Configure `HARNESS_EVOLUTION_SANDBOX_SOCKET` with that `unix:///` socket and `HARNESS_EVOLUTION_SANDBOX_IMAGE` with an `image@sha256:<digest>` reference. The image must contain `/usr/local/bin/python` and `/usr/bin/timeout`, have no embedded provider credentials, and run with the configured resource caps. Use `HARNESS_EVOLUTION_SANDBOX_DOCKER_BIN` if the Docker CLI is not `/usr/bin/docker`. No daemon, image or runtime means no qualification and no host-Python fallback.
 
+The host cgroup permits 64 PIDs for the full runtime, including runsc's own Sentry and Gofer threads. The sandboxed UID receives a separate nproc limit of 16. The dedicated worker must fit both limits. Run `tests/test_hg_a39_sandbox_boundaries.py` with the pinned image and socket to check a clean control, deadlines, and exclusion of synthetic worker files and environment values through the real container path.
+
 ```bash
 python -m pytest -q apps/harness_generations/tests apps/harness_generations/research
 ```
