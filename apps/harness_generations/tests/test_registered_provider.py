@@ -301,3 +301,29 @@ def test_structural_result_waits_for_cost_without_repeating_search(monkeypatch):
     artifact = json.loads(bytes(completed.artifacts.get().payload_bytes))
     assert artifact["receipt"]["external_cost_units"] == 0.25
     assert artifact["replacement_text"] == '{"proposal":1}'
+
+
+def test_live_provider_refuses_missing_or_cross_boundary_profile(settings, tmp_path):
+    from types import SimpleNamespace
+
+    from apps.harness_generations.providers import registered_provider
+
+    root = tmp_path / "profiles"
+    root.mkdir()
+    settings.HARNESS_EVOLUTION_PROFILE_DIR = str(root)
+    settings.HARNESS_EVOLUTION_LOCAL_DEPLOYMENT = False
+    job = SimpleNamespace(
+        pk="absent", local_inputs_json=None, locality="hosted_control_plane",
+        manifest_digest="sha256:" + "0" * 64,
+    )
+    assert registered_provider(job) is None
+    outside = tmp_path / "not-a-profile"
+    outside.write_text("{}")
+    (root / ("0" * 64 + ".json")).symlink_to(outside)
+    assert registered_provider(job) is None
+    job.manifest_digest = "invalid"
+    assert registered_provider(job) is None
+    job.locality = "local_only"
+    assert registered_provider(job) is None
+    job.locality = "external_gpu_worker"
+    assert registered_provider(job) is None

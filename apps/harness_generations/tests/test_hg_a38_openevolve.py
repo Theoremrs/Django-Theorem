@@ -5,10 +5,10 @@ checkpoint/restart, and strictly env-gated live OpenEvolve execution.
 from __future__ import annotations
 
 import asyncio
-from importlib import import_module
-import os
 import json
 import math
+import os
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -145,3 +145,40 @@ def test_protected_search_bridge_does_not_run_immutable_mutations(tmp_path):
     assert score_search_candidate(
         candidate, BASE_COMPONENT_SOURCE, PROTECTED_EVALUATOR, {}, timeout_seconds=1,
     ) == {"combined_score": 0.0, "accepted": 0.0}
+
+
+def test_controller_export_excludes_missing_or_refused_scores(monkeypatch, tmp_path):
+    """Wire-level filter test only. The worker qualification runs the actual controller."""
+    from types import SimpleNamespace
+
+    from apps.harness_generations.openevolve_process import main
+
+    library = pytest.importorskip("openevolve")
+    winner = SimpleNamespace(
+        id="child", parent_id="seed", iteration_found=2, metadata={"island": 1},
+        metrics={"accepted": 1.0}, code="proposal",
+    )
+    programs = {
+        "child": winner,
+        "denied": SimpleNamespace(metrics={"accepted": 0.0}),
+        "unknown": SimpleNamespace(metrics={}),
+    }
+
+    async def resume(iterations, checkpoint_path):
+        assert iterations == 2
+        assert checkpoint_path == "checkpoint_1"
+        return winner
+
+    monkeypatch.setattr(library.config, "load_config", lambda path: {})
+    monkeypatch.setattr(library, "OpenEvolve", lambda **kwargs: SimpleNamespace(
+        database=SimpleNamespace(programs=programs), run=resume,
+    ))
+    destination = tmp_path / "eligible.json"
+    asyncio.run(main("seed", "bridge", "config", "output", "2", "checkpoint_1", destination))
+    assert json.loads(destination.read_bytes()) == {
+        "population": [{
+            "id": "child", "parent_id": "seed", "iteration": 2, "island": 1,
+            "source": "proposal", "search_metrics": {"accepted": 1.0},
+        }],
+        "best": "child",
+    }
