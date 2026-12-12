@@ -5,6 +5,7 @@ listener, with no Django settings, database, tool executor or model fallback.
 """
 
 import argparse
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import select
@@ -62,9 +63,23 @@ def _prompt(obs):
     )
 
 
-def _finding(obs, text):
+def _degenerate(text, prompt):
+    # A base model can continue the input verbatim or loop until the token
+    # limit. Do not turn either into primary context. This is not a fact check.
+    if len(text.splitlines()) != 1:
+        return True
+    words = text.casefold().split()
+    if " ".join(words) in " ".join(prompt.casefold().split()):
+        return True
+    phrases = Counter(zip(words, words[1:], words[2:], words[3:]))
+    return any(count >= 3 for count in phrases.values())
+
+
+def _finding(obs, text, prompt):
     text = text.strip()
     if not text or text.upper().startswith("NONE") or len(text.encode()) > 2048:
+        return None
+    if _degenerate(text, prompt):
         return None
     fingerprint = sha256_prefixed(" ".join(text.casefold().split()).encode())
     return {
@@ -120,7 +135,7 @@ class _Handler(BaseHTTPRequestHandler):
             ) if prompt else ""
             if stopped():
                 return
-            payload = json.dumps(_finding(observation, text)).encode()
+            payload = json.dumps(_finding(observation, text, prompt)).encode()
         except Exception:
             # Inference errors are not advice. Do not put model inputs on the wire.
             self.send_error(503)

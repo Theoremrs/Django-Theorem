@@ -132,6 +132,15 @@ person must request `"cognitionEvidence": true` per private turn. Status-only
 snapshots return JSON null. The service loads no training adapter, does not
 connect to a database or tools, and holds no shared conversation state.
 
+The listener treats a multiline continuation, a verbatim fragment of the
+prompt after case and whitespace normalization, or a four-word phrase
+repeated at least three times as abstention. These checks run in the side
+worker before creating a finding. They can discard valid multiline feedback.
+They cannot establish that a novel one-line claim is accurate. The foreground
+still treats each finding as untrusted. The journal can distinguish an
+explicit primary acknowledgment from silence, but neither serves as a
+fitness score.
+
 The listener verifies package versions, source and weight hashes before
 loading. It restricts POST to a 128 KiB JSON request, the configured tenant,
 a pinned checkpoint, at most 16 recurrent steps, a 2,048-token prompt and
