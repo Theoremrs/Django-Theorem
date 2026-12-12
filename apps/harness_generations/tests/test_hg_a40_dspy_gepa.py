@@ -110,12 +110,25 @@ def test_gepa_refuses_missing_declared_training_lineage():
         )
 
 
-def test_pinned_gepa_compile_with_offline_lm_fixture():
+def test_pinned_gepa_compile_with_offline_lm_fixture(monkeypatch):
     """Real compile API smoke, not a live optimizer or improvement claim."""
-    pytest.importorskip("dspy")
+    dspy = pytest.importorskip("dspy")
     pytest.importorskip("gepa")
     from dspy.utils import DummyLM
 
+    # Partial metadata can arrive on scoring calls. Neither half alone
+    # establishes that a predictor received a diagnostic for reflection.
+    compile_gepa = dspy.GEPA
+
+    def check_scoring(**options):
+        assert options["num_threads"] == 1  # serial metric budget
+        example = dspy.Example(answer="ok", diagnostic="fixture")
+        score = options["metric"]
+        score(example, example, pred_name="predict")
+        score(example, example, pred_trace=[])
+        return compile_gepa(**options)
+
+    monkeypatch.setattr(dspy, "GEPA", check_scoring)
     split = SemanticCorpusSplit(frozenset({"train"}), frozenset({"val"}), frozenset({"holdout"}))
     rows = {
         i: {"causal_lineage_id": i, "question": i, "answer": "ok", "diagnostic": "fixture"}
