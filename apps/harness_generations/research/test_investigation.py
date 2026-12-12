@@ -12,8 +12,14 @@ from .test_huginn_worker import infer, request
 
 @contextmanager
 def investigating(choices, **opts):
+    paired = iter(
+        item
+        for choice in choices
+        for item in ([choice] if choice == "wait" else [choice, choice])
+    )
+
     def choose(prompt, options, depth):
-        wanted = next(choices)
+        wanted = next(paired)
         index = next(i for i, name in enumerate(options) if name.startswith(wanted))
         return index
 
@@ -194,3 +200,78 @@ def test_admitted_source_is_fully_readable_with_a_stable_locator():
 
     Investigator(choose).investigate(obs, window, 8, 3, lambda: False)
     assert "tail" in views[-1]
+
+
+def test_http_position_bias_cannot_execute_probe():
+    from .investigation import Check, Source
+
+    executed = []
+    target = "def public(x): return 0"
+    check = Check("probe public(3)", lambda text: executed.append(text) or "returned 0")
+    checks = {Source("unused", target).digest: (check,)}
+    menus = []
+
+    def choose(view, menu, depth):
+        menus.append(menu)
+        return menus[0].index("probe public(3)")
+
+    with local_server(0, "tenant", None, choose=choose, checks=checks) as server:
+        worker = threading.Thread(target=server.handle_request)
+        worker.start()
+        body = observation(source=target)
+        body["max_output_tokens"] = 2
+        status, result = infer(server.server_address, body)
+        worker.join(2)
+    assert (status, result) == (200, b"null")
+    assert not executed
+    assert not next(iter(server.investigator.desks.values())).tried
+    assert len(menus) == 2 and all(a != b for a, b in zip(*menus, strict=True))
+
+
+@pytest.mark.parametrize(
+    "budget,cancel,expected", [(1, False, 0), (2, True, 1), (2, False, 2)]
+)
+def test_position_confirmation_obeys_cancellation_and_budget(budget, cancel, expected):
+    from .investigation import Investigator
+
+    calls = []
+
+    def select(view, menu, depth):
+        calls.append(menu)
+        return next(i for i, label in enumerate(menu) if label.startswith("inspect"))
+
+    obs = observation()["observation"]
+    worker = Investigator(select, confirm_position=True)
+    worker.investigate(
+        obs, json.loads(obs["summary"]), 8, budget, lambda: cancel and bool(calls)
+    )
+    assert len(calls) == expected
+    if cancel:
+        assert not worker.desks
+    else:
+        assert len(next(iter(worker.desks.values())).results) == int(expected == 2)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("method", "_unsafe"),
+        ("method", "a.b"),
+        ("inputs", [True]),
+        ("inputs", []),
+        ("inputs", [2**31]),
+        ("sha256", "missing"),
+        ("other", 1),
+    ],
+)
+def test_bad_probe_configuration_never_reaches_execution(tmp_path, field, value):
+    from .investigation import probe_catalog
+
+    path = tmp_path / "bad.json"
+    path.write_text(
+        json.dumps(
+            [{"method": "main", "sha256": "f" * 64, "inputs": [0], field: value}]
+        )
+    )
+    with pytest.raises(ValueError):
+        probe_catalog(path, None)

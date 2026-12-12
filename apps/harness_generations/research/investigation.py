@@ -73,6 +73,21 @@ def _probe(sandbox, method, value):
     return Check(f"probe {method}({value})", run)
 
 
+def _parse_entry(entry):
+    if set(entry) != {"sha256", "method", "inputs"}:
+        raise ValueError("unexpected probe fields")
+    pin, method, values = entry["sha256"], entry["method"], entry["inputs"]
+    if not re.fullmatch("[a-f0-9]{64}", pin):
+        raise ValueError("invalid or duplicate source pin")
+    if not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]{0,63}", method):
+        raise ValueError("invalid entry point")
+    if not isinstance(values, list) or not 1 <= len(values) <= 12:
+        raise ValueError("invalid probe count")
+    if any(type(v) is not int or abs(v) > 2**31 - 1 for v in values):
+        raise ValueError("invalid probe input")
+    return pin, method, values
+
+
 def probe_catalog(path, sandbox):
     """Operator-selected pure Python probes. Refuse arbitrary model arguments."""
     entries = json.loads(path.read_text())
@@ -80,17 +95,9 @@ def probe_catalog(path, sandbox):
         raise ValueError("invalid probe manifest")
     catalog = {}
     for entry in entries:
-        if set(entry) != {"sha256", "method", "inputs"}:
-            raise ValueError("unexpected probe fields")
-        pin, method, values = entry["sha256"], entry["method"], entry["inputs"]
-        if pin in catalog or not re.fullmatch("[a-f0-9]{64}", pin):
-            raise ValueError("invalid or duplicate source pin")
-        if not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]{0,63}", method):
-            raise ValueError("invalid entry point")
-        if not isinstance(values, list) or not 1 <= len(values) <= 12:
-            raise ValueError("invalid probe count")
-        if any(type(v) is not int or abs(v) > 2**31 - 1 for v in values):
-            raise ValueError("invalid probe input")
+        pin, method, values = _parse_entry(entry)
+        if pin in catalog:
+            raise ValueError("duplicate source pin")
         catalog[pin] = tuple(_probe(sandbox, method, value) for value in values)
     return catalog
 
@@ -181,7 +188,8 @@ def admitted_sources(obs, window):
 
 
 class Investigator:
-    def __init__(self, choose, checks=None):
+    def __init__(self, choose, checks=None, *, confirm_position=False):
+        self.confirm_position = confirm_position
         self.choose = choose
         self.checks = checks or {}
         self.desks = {}
@@ -218,18 +226,33 @@ class Investigator:
         return result
 
     def _work(self, desk, sources, task, depth, budget, stopped):
-        for _ in range(min(8, budget)):
+        # A confirmation consumes a second forward pass from the original budget.
+        passes = 2 if self.confirm_position else 1
+        for _ in range(min(8, budget) // passes):
             if stopped():
                 break
             actions = desk.actions(sources, self.checks)
             labels = [label for label, _ in actions]
-            index = self.choose(desk.view(task, sources), labels, depth)
-            if type(index) is not int or not 0 < index < len(actions) or stopped():
+            index = self._select(desk.view(task, sources), labels, depth, stopped)
+            if not index or stopped():
                 break
             result = desk.execute(*actions[index])
             if result is not None:
                 return result
         return None
+
+    def _select(self, view, labels, depth, stopped):
+        index = self.choose(view, labels, depth)
+        if type(index) is not int or not 0 < index < len(labels) or stopped():
+            return 0
+        if not self.confirm_position:
+            return index
+        if labels.count(labels[index]) != 1:
+            return 0
+        # Move every action, including silence. Compare the actual action.
+        rotated = labels[1:] + labels[:1]
+        other = self.choose(view, rotated, depth)
+        return index if type(other) is int and other == index - 1 else 0
 
 
 def action_selector(model, tokenizer):

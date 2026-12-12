@@ -179,7 +179,7 @@ def local_server(port, tenant, generate, *, choose=None, checks=None):
         raise ValueError("tenant required")
     # HTTPServer handles one request at a time. No thread queue holding GPU jobs.
     server = _Worker(("127.0.0.1", port), _Handler)
-    server.investigator = Investigator(choose, checks) if choose else None
+    server.investigator = Investigator(choose, checks, confirm_position=True) if choose else None
     server.tenant = tenant
     server.generate = generate
     return server
