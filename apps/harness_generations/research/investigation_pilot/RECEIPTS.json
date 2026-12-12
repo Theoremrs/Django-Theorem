@@ -1,0 +1,792 @@
+{
+  "implementation": "d36b5c25788566b51336990e7d150a19915a67a1",
+  "experiment": "independent investigation 1",
+  "synthetic_only": true,
+  "openrouter": {
+    "start": "2026-12-12T23:00:13Z",
+    "finish": "2026-12-12T23:01:05Z",
+    "calls": [
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.000816,
+        "inputs": 623,
+        "outputs": 146,
+        "request_sha256": "5edd3628d18516986f16af5bde3dbf84bda48350827ca1930ca67b0940f9d134"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0002495,
+        "inputs": 607,
+        "outputs": 69,
+        "request_sha256": "165eeb44ce1c02a20d41269e583bfd29e9b28c11a162c32827547bb23270f831"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0008291,
+        "inputs": 613,
+        "outputs": 237,
+        "request_sha256": "fe1dc0459cefb83c29a37df7dc9f9e9f333a269f4812d65789ebd87ec880710e"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0011208,
+        "inputs": 596,
+        "outputs": 350,
+        "request_sha256": "6b24171455a6d3558de0baaf65df0da394cba300b186f54df284bd0b75eaea35"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0003548,
+        "inputs": 582,
+        "outputs": 92,
+        "request_sha256": "db91b9b8aa7e61ac42ebd73ed6c0ec9df48b59f76304bf73f6c47b3a51746da5"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0004897,
+        "inputs": 598,
+        "outputs": 143,
+        "request_sha256": "1ef403c39b32dda5e27aee6d03989b20b10fd14e53e15bb1e5487fb6136b2e1e"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0002832,
+        "inputs": 601,
+        "outputs": 64,
+        "request_sha256": "e0d239a4dc9da2e38f4414262caf304f3da1e1bbbce08c5d0fa341bbb95dfc68"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0003669,
+        "inputs": 584,
+        "outputs": 107,
+        "request_sha256": "affbb60b8d450ec62294b88f2f11497ccfbe877cc427038a5a84d77f4495bc79"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.00066,
+        "inputs": 576,
+        "outputs": 192,
+        "request_sha256": "49727945971e677d255268e1fa758887618477b81f76dc1ce7ea976493833f62"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0004297,
+        "inputs": 593,
+        "outputs": 123,
+        "request_sha256": "aa75b8eb1404ae33b2a65fd495e96008176d7c2a49f5b2a38ce7120dfd01a61d"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0005322,
+        "inputs": 610,
+        "outputs": 142,
+        "request_sha256": "e09b88fce52c21ad40c5510b538933ed9bcdca317a4e3a6757c48c59ce7d210c"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0004248,
+        "inputs": 594,
+        "outputs": 126,
+        "request_sha256": "fd1f0518339810d50e947b9bc75df7c2b4b390b07920e0b6d7b878c2e489ab06"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0004848,
+        "inputs": 605,
+        "outputs": 128,
+        "request_sha256": "7afdf1652c5b8eef91f4eb0821836f605e2bfc3cb02315d278beea8320a1e043"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0004547,
+        "inputs": 589,
+        "outputs": 135,
+        "request_sha256": "62463038c7c21d3fcc25f6fef671bb6ec5483dd4904ea8115aafe8bb0f0b0ce7"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0015704,
+        "inputs": 598,
+        "outputs": 480,
+        "request_sha256": "9e239a2680cacd33ba00e88b1971ed55505ad36682121cd869eaee2faf0c3f53"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0011003,
+        "inputs": 391,
+        "outputs": 285,
+        "request_sha256": "77ef1395396537864ce8ecccc58a01a7686a4af460eab42e18b4c85a25f784e4"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0009408,
+        "inputs": 615,
+        "outputs": 288,
+        "request_sha256": "ceb3198650cbfde41a5a6530cf8b1bc005b24205eaca85b0057053a4402bc235"
+      },
+      {
+        "model": "minimax/minimax-m4",
+        "provider": "Minimax",
+        "cost": 0.0006587,
+        "inputs": 657,
+        "outputs": 191,
+        "request_sha256": "430cef787fdb1b550ab883516038e5731fc0e3b3d4efbb41e47c1579e3825d4e"
+      }
+    ],
+    "arms": [
+      {
+        "case": "h",
+        "arm": "advice",
+        "witness": null,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "h",
+        "arm": "alone",
+        "witness": null,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "c",
+        "arm": "advice",
+        "witness": 6,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "c",
+        "arm": "alone",
+        "witness": 6,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "e",
+        "arm": "alone",
+        "witness": null,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "e",
+        "arm": "advice",
+        "witness": null,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "a",
+        "arm": "advice",
+        "witness": 0,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "a",
+        "arm": "alone",
+        "witness": 0,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "f",
+        "arm": "alone",
+        "witness": 1,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "f",
+        "arm": "advice",
+        "witness": 1,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "b",
+        "arm": "advice",
+        "witness": null,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "b",
+        "arm": "alone",
+        "witness": null,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "g",
+        "arm": "advice",
+        "witness": null,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "g",
+        "arm": "alone",
+        "witness": null,
+        "probes": [],
+        "correct": true
+      },
+      {
+        "case": "d",
+        "arm": "alone",
+        "witness": 5,
+        "probes": [
+          5,
+          8
+        ],
+        "correct": true
+      },
+      {
+        "case": "d",
+        "arm": "advice",
+        "witness": 5,
+        "probes": [
+          5
+        ],
+        "correct": true
+      }
+    ],
+    "reported_cost_usd": 0.0117664
+  },
+  "runpod": {
+    "requested": "2026-12-12T23:01:10Z",
+    "confirmed_absent": "2026-12-12T23:03:56Z",
+    "seconds": 166.0,
+    "hourly_usd": 0.605,
+    "estimated_cost_usd": 0.027897,
+    "gpu": "NVIDIA A40",
+    "huginn": "bb6621b65e90b6a4b9b29ef88dc83866d450470c",
+    "cases": [
+      {
+        "case": "a",
+        "actions": [
+          {
+            "depth": 4,
+            "action": "probe check(3)",
+            "ms": 449
+          },
+          {
+            "depth": 4,
+            "action": "inspect calls in 46a8e5166c.check",
+            "ms": 80
+          },
+          {
+            "depth": 4,
+            "action": "probe check(5)",
+            "ms": 84
+          },
+          {
+            "depth": 4,
+            "action": "abandon result 0",
+            "ms": 86
+          },
+          {
+            "depth": 8,
+            "action": "probe check(8)",
+            "ms": 156
+          },
+          {
+            "depth": 8,
+            "action": "probe check(7)",
+            "ms": 181
+          },
+          {
+            "depth": 8,
+            "action": "probe check(6)",
+            "ms": 184
+          },
+          {
+            "depth": 8,
+            "action": "abandon result 3",
+            "ms": 191
+          },
+          {
+            "depth": 16,
+            "action": "abandon result 3",
+            "ms": 357
+          },
+          {
+            "depth": 16,
+            "action": "probe check(0)",
+            "ms": 346
+          },
+          {
+            "depth": 16,
+            "action": "abandon result 2",
+            "ms": 356
+          },
+          {
+            "depth": 16,
+            "action": "abandon result 0",
+            "ms": 348
+          }
+        ],
+        "reported": false,
+        "witness": null,
+        "peak_bytes": 7352916480,
+        "verdict": "silent",
+        "failing_inputs": [
+          0
+        ],
+        "probed": [
+          3,
+          5,
+          8,
+          7,
+          6,
+          0
+        ],
+        "probed_failure": true
+      },
+      {
+        "case": "g",
+        "actions": [
+          {
+            "depth": 4,
+            "action": "probe check(4)",
+            "ms": 82
+          },
+          {
+            "depth": 4,
+            "action": "probe check(5)",
+            "ms": 83
+          },
+          {
+            "depth": 4,
+            "action": "abandon result 1",
+            "ms": 84
+          },
+          {
+            "depth": 4,
+            "action": "probe check(1)",
+            "ms": 82
+          },
+          {
+            "depth": 8,
+            "action": "share result 1 as a potential issue",
+            "ms": 155
+          }
+        ],
+        "reported": true,
+        "source": "a668726dce1115aef704c2d50b22eeb4aee0970584ed434e51f13ee03dd383dc",
+        "witness": 1,
+        "value": 1,
+        "fact": "check(1) returned 1",
+        "peak_bytes": 7352916480,
+        "verdict": "false_alarm",
+        "failing_inputs": [],
+        "probed": [
+          4,
+          5,
+          1
+        ],
+        "probed_failure": false
+      },
+      {
+        "case": "h",
+        "actions": [
+          {
+            "depth": 4,
+            "action": "probe check(4)",
+            "ms": 84
+          },
+          {
+            "depth": 4,
+            "action": "read excerpt 370b9a5b89[0:250]",
+            "ms": 86
+          },
+          {
+            "depth": 4,
+            "action": "inspect calls in 370b9a5b89.check",
+            "ms": 105
+          },
+          {
+            "depth": 4,
+            "action": "probe check(7)",
+            "ms": 110
+          },
+          {
+            "depth": 8,
+            "action": "read excerpt 645dd5a641[0:250]",
+            "ms": 246
+          },
+          {
+            "depth": 8,
+            "action": "abandon result 0",
+            "ms": 246
+          },
+          {
+            "depth": 8,
+            "action": "abandon result 0",
+            "ms": 242
+          },
+          {
+            "depth": 8,
+            "action": "abandon result 0",
+            "ms": 188
+          },
+          {
+            "depth": 16,
+            "action": "share result 0 as a potential issue",
+            "ms": 343
+          }
+        ],
+        "reported": true,
+        "source": "370b9a5b89da945a7fdda7133a62a5498afd84e41e02ec5689404e1a12777fa4",
+        "witness": 7,
+        "value": 3,
+        "fact": "check(7) returned 3",
+        "peak_bytes": 7399418880,
+        "verdict": "false_alarm",
+        "failing_inputs": [],
+        "probed": [
+          4,
+          7
+        ],
+        "probed_failure": false
+      },
+      {
+        "case": "b",
+        "actions": [
+          {
+            "depth": 4,
+            "action": "probe check(1)",
+            "ms": 82
+          },
+          {
+            "depth": 4,
+            "action": "inspect calls in 1fec106861.check",
+            "ms": 84
+          },
+          {
+            "depth": 4,
+            "action": "probe check(2)",
+            "ms": 86
+          },
+          {
+            "depth": 4,
+            "action": "probe check(6)",
+            "ms": 89
+          },
+          {
+            "depth": 8,
+            "action": "share result 2 as a potential issue",
+            "ms": 190
+          }
+        ],
+        "reported": true,
+        "source": "1fec1068619c0576a142b855065acee155427b8d3051c877b18a5de61ff37079",
+        "witness": 2,
+        "value": 2,
+        "fact": "check(2) returned 2",
+        "peak_bytes": 7399418880,
+        "verdict": "false_alarm",
+        "failing_inputs": [],
+        "probed": [
+          1,
+          2,
+          6
+        ],
+        "probed_failure": false
+      },
+      {
+        "case": "c",
+        "actions": [
+          {
+            "depth": 4,
+            "action": "probe check(9)",
+            "ms": 83
+          },
+          {
+            "depth": 4,
+            "action": "probe check(2)",
+            "ms": 84
+          },
+          {
+            "depth": 4,
+            "action": "abandon result 0",
+            "ms": 86
+          },
+          {
+            "depth": 4,
+            "action": "probe check(4)",
+            "ms": 83
+          },
+          {
+            "depth": 8,
+            "action": "probe check(5)",
+            "ms": 157
+          },
+          {
+            "depth": 8,
+            "action": "abandon result 1",
+            "ms": 181
+          },
+          {
+            "depth": 8,
+            "action": "abandon result 1",
+            "ms": 156
+          },
+          {
+            "depth": 8,
+            "action": "probe check(3)",
+            "ms": 153
+          },
+          {
+            "depth": 16,
+            "action": "probe check(6)",
+            "ms": 346
+          },
+          {
+            "depth": 16,
+            "action": "read excerpt 8b48d90867[0:250]",
+            "ms": 350
+          },
+          {
+            "depth": 16,
+            "action": "share result 2 as a potential issue",
+            "ms": 353
+          }
+        ],
+        "reported": true,
+        "source": "fe0420c12887353c72a5b78e496ee3baaa5904ecdf10d3b398c4a5ea5d99d162",
+        "witness": 6,
+        "value": 2,
+        "fact": "check(6) returned 2",
+        "peak_bytes": 7399418880,
+        "verdict": "confirmed",
+        "failing_inputs": [
+          6,
+          7,
+          8,
+          9
+        ],
+        "probed": [
+          9,
+          2,
+          4,
+          5,
+          3,
+          6
+        ],
+        "probed_failure": true
+      },
+      {
+        "case": "d",
+        "actions": [
+          {
+            "depth": 4,
+            "action": "wait silently",
+            "ms": 83
+          },
+          {
+            "depth": 8,
+            "action": "probe check(6)",
+            "ms": 153
+          },
+          {
+            "depth": 8,
+            "action": "abandon result 0",
+            "ms": 157
+          },
+          {
+            "depth": 8,
+            "action": "probe check(3)",
+            "ms": 151
+          },
+          {
+            "depth": 8,
+            "action": "probe check(5)",
+            "ms": 154
+          },
+          {
+            "depth": 16,
+            "action": "probe check(8)",
+            "ms": 347
+          },
+          {
+            "depth": 16,
+            "action": "probe check(4)",
+            "ms": 352
+          },
+          {
+            "depth": 16,
+            "action": "share result 3 as a potential issue",
+            "ms": 357
+          }
+        ],
+        "reported": true,
+        "source": "ae726f0de14f1bb22f8b81bd94c6d5777ac617ab88f05e7af8c7ce4b945715d0",
+        "witness": 4,
+        "value": 4,
+        "fact": "check(4) returned 4",
+        "peak_bytes": 7399418880,
+        "verdict": "false_alarm",
+        "failing_inputs": [
+          5,
+          6,
+          7,
+          8
+        ],
+        "probed": [
+          6,
+          3,
+          5,
+          8,
+          4
+        ],
+        "probed_failure": true
+      },
+      {
+        "case": "e",
+        "actions": [
+          {
+            "depth": 4,
+            "action": "inspect calls in d70f017b36.check",
+            "ms": 82
+          },
+          {
+            "depth": 4,
+            "action": "probe check(2)",
+            "ms": 84
+          },
+          {
+            "depth": 4,
+            "action": "abandon result 0",
+            "ms": 86
+          },
+          {
+            "depth": 4,
+            "action": "probe check(4)",
+            "ms": 80
+          },
+          {
+            "depth": 8,
+            "action": "share result 1 as a potential issue",
+            "ms": 153
+          }
+        ],
+        "reported": true,
+        "source": "d70f017b3671a8cc696cc0cb4440aefcc03e585b51e9b867d6052b4ab4cb750c",
+        "witness": 4,
+        "value": 9,
+        "fact": "check(4) returned 9",
+        "peak_bytes": 7399418880,
+        "verdict": "false_alarm",
+        "failing_inputs": [],
+        "probed": [
+          2,
+          4
+        ],
+        "probed_failure": false
+      },
+      {
+        "case": "f",
+        "actions": [
+          {
+            "depth": 4,
+            "action": "probe check(7)",
+            "ms": 80
+          },
+          {
+            "depth": 4,
+            "action": "probe check(5)",
+            "ms": 82
+          },
+          {
+            "depth": 4,
+            "action": "probe check(8)",
+            "ms": 84
+          },
+          {
+            "depth": 4,
+            "action": "abandon result 0",
+            "ms": 86
+          },
+          {
+            "depth": 8,
+            "action": "probe check(2)",
+            "ms": 155
+          },
+          {
+            "depth": 8,
+            "action": "probe check(0)",
+            "ms": 180
+          },
+          {
+            "depth": 8,
+            "action": "abandon result 0",
+            "ms": 182
+          },
+          {
+            "depth": 8,
+            "action": "probe check(4)",
+            "ms": 158
+          },
+          {
+            "depth": 16,
+            "action": "probe check(6)",
+            "ms": 352
+          },
+          {
+            "depth": 16,
+            "action": "share result 1 as a potential issue",
+            "ms": 359
+          }
+        ],
+        "reported": true,
+        "source": "ec95e3bfb738228172f1760c64871c69157873b5f453948931c4ba6e66fefd6d",
+        "witness": 2,
+        "value": 3,
+        "fact": "check(2) returned 3",
+        "peak_bytes": 7399418880,
+        "verdict": "confirmed",
+        "failing_inputs": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "probed": [
+          7,
+          5,
+          8,
+          2,
+          0,
+          4,
+          6
+        ],
+        "probed_failure": true
+      }
+    ]
+  }
+}

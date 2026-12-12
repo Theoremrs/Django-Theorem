@@ -52,3 +52,21 @@ THEOREM_RUN_HG_A36_PROCESS=1 python -m pytest -q \
 ```
 
 The test creates a new broker with append-only persistence and a unique Celery queue in each case. It kills actual worker and broker processes, restarts each, and checks launch and immutable artifact counts against an independent, fsynced, nonbillable provider ledger. The cases stop before launch, after provider acceptance but before Django receives its token, after that same ambiguous acceptance followed by cancellation, and after a durable result checkpoint before artifact publication. No live provider, callback destination, deployment worker, or existing broker is used.
+
+## Optional independent Huginn investigation
+
+The existing local evidence worker accepts `--investigate`. Keep the normal private local deployment and native per-run evidence consent. With this flag the same `/infer` listener and pinned Huginn checkpoint use discrete action selection. Without it the earlier reviewer stays unchanged. A task description alone cannot open the workbench. The first inspectable CodeMode result can. The foreground never joins the worker.
+
+The workbench offers scoped excerpt reads, Python syntax inspection, operator-bound function probes, abandoning a result, sharing an observed result or remaining silent. Huginn chooses a fresh action from the current options using the highest next-letter logit at the requested recurrent depth. There is no required action order. At most eight choices run per observation, subject to the caller's token and time ceilings. Each choice runs one recurrent forward pass. Cancellation is checked between passes and before publication. Already-running kernels and sandbox calls cannot be preempted immediately.
+
+One listener owns the in-memory working state. The key includes tenant, run, epoch, revision and exact task. A repeated event does no work. Each of at most 32 workspaces keeps five recent results plus attempted operations for currently admitted objects. The next snapshot drops results whose source reference or bytes are absent. Inactivity expires state after five minutes. No journal, credential store, repository directory or other chat is accessible through the action menu. There is no training or model-generated shell or Python execution. This does not provide durable object access across sessions. A separate source grant and an owner-backed resolver would be needed for that.
+
+To add isolated executable checks, supply an operator-owned `--probe-manifest` JSON file and configure Django settings and the existing isolated Python gVisor runtime. This capability is off by default. An example manifest shape follows. Replace the digest with the exact SHA-256 hex of the approved UTF-8 excerpt.
+
+```json
+[{"sha256":"<64 lowercase hexadecimal characters>","method":"check","inputs":[0,4,9]}]
+```
+
+The operator selects one public function and up to twelve bounded integer inputs per digest. A single invocation accepts a Boolean or bounded integer result from the sandbox, with a four-second deadline. No dynamic module import or host execution fallback is offered. The source is the same redacted excerpt seen by Huginn. Review every approved source as a complete self-contained program. Never authorize a truncated file or expand user consent through the manifest. Syntax inspection only describes the parsed text, including nested definitions. It cannot establish that an actual caller reached the code.
+
+A selected result is returned as advisory data with a supporting object reference, operation and digest. The ordinary host still decides whether to admit it at a subsequent provider boundary. `share` is a proposal. Neither a syntactic call list nor one observed function result proves a defect. The [independent investigation pilot](research/investigation_pilot/PROTOCOL.md) separately tests reproduction and false alarms against a local executable reference.

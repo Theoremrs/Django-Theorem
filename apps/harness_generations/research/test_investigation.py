@@ -149,7 +149,7 @@ def test_scope_expires_and_memory_is_bounded(monkeypatch):
             dict(obs, run_id=str(i)), json.loads(obs["summary"]), 8, 8, lambda: False
         )
     assert len(worker.desks) == 32 and all(k[1] != "0" for k in worker.desks)
-    later = time.monotonic() + 301
+    later = max(desk.touched for desk in worker.desks.values()) + 300
     monkeypatch.setattr(time, "monotonic", lambda: later)
     worker.expire()
     assert not worker.desks

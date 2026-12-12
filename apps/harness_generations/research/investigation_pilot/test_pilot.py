@@ -118,3 +118,14 @@ def test_bad_provider_receipt_cannot_buy_more_work(tmp_path, monkeypatch):
     with pytest.raises(control.Stop):
         client([], False)
     assert client.calls == 1
+
+
+def test_replay_scores_and_menu_bias_from_original_records():
+    from .audit import audit
+
+    report = audit()
+    assert report["primary"] == {"alone": 8, "advice": 8}
+    assert report["actions"] == 65 and report["first"] == 61
+    assert report["probes"] == 34 and report["exposed"] == 4
+    assert report["huginn"] == {"confirmed": 2, "false_alarm": 5, "silent": 1}
+    assert report["first_policy"] == {"confirmed": 3, "false_alarm": 4, "silent": 1}
