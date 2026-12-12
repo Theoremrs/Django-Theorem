@@ -64,6 +64,22 @@ def test_reviewed_raven_code_cpu_compatibility(tmp_path, monkeypatch):
                            do_sample=False, use_cache=False)
     assert continuation_tokens(ids, output[0].tolist(), 2)
 
+    # Exercise the serving path against the actual reviewed generation
+    # implementation on CPU. Cancel immediately after its first decode.
+    from .huginn_worker import _decode
+
+    class TinyTokenizer:
+        def encode(self, prompt, **kwargs):
+            assert kwargs["truncation"] and kwargs["max_length"] == 2048
+            return ids
+
+        def decode(self, suffix, **kwargs):
+            assert len(suffix) == 1
+            return "one bounded token"
+
+    stops = iter([False, True])
+    assert _decode(base, TinyTokenizer(), "Review this", 2, 5, lambda: next(stops)) == "one bounded token"
+
     base_path = tmp_path / "base"
     base.save_pretrained(base_path, safe_serialization=True)
     params = dict(base.named_parameters())

@@ -112,6 +112,42 @@ runtime artifact is explicitly unknown until separately settled. Technical
 success alone does not close the live resource-cost oracle, and no result
 changes an active adapter. A timeout or missing disposition is incomplete.
 
+### Local asynchronous review service
+
+The standalone `research/huginn_worker.py` serves native private run snapshots
+on a dedicated, single-tenant device. Use the R01 pinned environment, a
+reviewed complete local checkpoint cache and a dedicated GPU isolated from
+the primary model. Keep both processes on a trusted host with no untrusted
+local clients. The listener has no network authentication. Never forward it
+to a public interface or run it as a shared service.
+
+```sh
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python -m apps.harness_generations.research.huginn_worker --tenant example --port 18461
+```
+
+Start the native server with matching `THEOREM_HUGINN_TENANT=example` and
+`THEOREM_HUGINN_URL=http://127.0.0.1:18461/infer`. Keep
+`concurrent_inferences` at 1 in `THEOREM_HUGINN_LIMITS_JSON`. A verified
+person must request `"cognitionEvidence": true` per private turn. Status-only
+snapshots return JSON null. The service loads no training adapter, does not
+connect to a database or tools, and holds no shared conversation state.
+
+The listener verifies package versions, source and weight hashes before
+loading. It restricts POST to a 128 KiB JSON request, the configured tenant,
+a pinned checkpoint, at most 16 recurrent steps, a 2,048-token prompt and
+192 generated tokens. The model supplies only an optional proposition.
+The service binds it to the observed run and evidence, expires it after two
+minutes, and records maximum uncertainty because there is no calibration.
+One cost unit means one attempt, with every attempt independently counted
+by the native host even when no finding is emitted. This is not a price
+measurement. A disconnected client or elapsed deadline stops generation at
+a token boundary. A hung GPU kernel still requires external supervision.
+
+`research/test_huginn_worker.py` checks the real socket with controlled model
+responses. The optional reviewed-source CPU test in `test_huginn_pilot.py`
+exercises cancellation in the pinned Raven implementation using tiny random
+weights. Neither establishes live advice quality.
+
 ### R03 — Continual Huginn adaptation
 
 The shipped trainer reads an operator-only plan at `THEOREM_HG_R03_PLAN_JSON`
