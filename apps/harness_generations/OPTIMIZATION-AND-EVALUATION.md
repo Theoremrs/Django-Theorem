@@ -199,3 +199,41 @@ publication-only failure the exact report is replayed without new trials.
 This lane only executes supported tool-free foreground compositions. It is
 not evidence for effectful tasks, real model quality from a fixture provider,
 or paid/deployed operation.
+
+### Protected multi-step evidence lookup
+
+The operator-only command `python manage.py assess_harness` accepts the
+same three arguments and binding as the exact-text command. Use
+`plan.task_family = "evidence_lookup"` with a loopback catalog row
+supporting native function calls. An entry in the private `tasks` map
+could be
+
+```json
+{
+  "prompt": "Identify the build failure in the status log. Return fact failure.",
+  "documents": {
+    "a-build": "status: build failure caused by missing asset",
+    "z-news": "status: agenda unavailable"
+  },
+  "expected": {"facts": {"failure": "missing asset"}, "sources": ["a-build"]}
+}
+```
+
+Each question plus document map is limited to 16 KiB, with up to 32
+nonempty documents ordered by ID. Use IDs whose sort order reflects
+recency when testing the recent-items strategy. The protected scorer
+commits to `evidence_lookup/v1` followed by a newline and compact sorted
+UTF-8 JSON. The scorer stays outside the model input. A correct answer
+contains the same facts and cites the same one to three sources, regardless
+of key order, citation order and JSON whitespace. Every citation must be
+backed by a native search and read in that arm. Only the isolated
+in-memory reads are available. This task gives no authority to use the
+workspace or write files.
+
+Native allows five requests total, a shared 35-second deadline, and at
+most 512 generated tokens across all requests. The assessor verifies
+returned usage against the step totals and signs outcomes for native
+verification. A well-formed answer with a different diagnosis counts as
+a loss. Invalid responses cannot qualify. This controlled task tests
+retrieval behavior and structured answers, without establishing model
+quality on unrestricted agent workloads.
